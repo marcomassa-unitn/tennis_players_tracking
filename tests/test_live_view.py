@@ -98,3 +98,57 @@ def test_the_stats_panel_counts_sides_apart_from_the_total():
     counts = {1: {"groundstroke": 2}, 2: {}}
     panel = render_stats_panel((760, 540), counts, ["groundstroke"], sides={1: {"F": 1, "B": 1}})
     assert panel.shape == (540, 760, 3)
+
+
+def _clip_dir(tmp_path):
+    from live_view import _SUMMARY_FIGS
+    for _, rel in _SUMMARY_FIGS:
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+    return _SUMMARY_FIGS
+
+
+def _touch(path, mtime):
+    import os
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("x")
+    os.utime(path, (mtime, mtime))
+
+
+def test_summary_figures_older_than_their_csv_are_stale(tmp_path):
+    from live_view import _analysis_ready
+    figs = _clip_dir(tmp_path)
+    shots, players = tmp_path / "shot_analysis" / "shots.csv", tmp_path / "players.csv"
+    _touch(tmp_path / "shot_analysis" / "bounces.csv", 1000)
+    _touch(shots, 1000)
+    _touch(players, 1000)
+    for _, rel in figs:
+        _touch(tmp_path / rel, 2000)
+    assert _analysis_ready(str(tmp_path), str(shots), str(players))
+    _touch(tmp_path / "shot_analysis" / "bounces.csv", 3000)      # new results unzipped
+    assert not _analysis_ready(str(tmp_path), str(shots), str(players))
+
+
+def test_summary_figures_are_drawn_from_the_runs_own_csvs(tmp_path, monkeypatch):
+    import analysis.bounce_detection as bd
+    import analysis.player_analysis as pa
+    import analysis.shot_analysis as sa
+    from live_view import _generate_analysis_figures
+    monkeypatch.setattr(pa, "_load_and_convert", lambda *a: {1: "track"})
+    for name in ("_save_heatmaps", "_compute_zone_stats", "_save_zone_outputs"):
+        monkeypatch.setattr(pa, name, lambda *a: None)
+    drawn = {}
+    monkeypatch.setattr(bd, "save_bounce_map", lambda b, d: drawn.setdefault("bounces", len(b)))
+    monkeypatch.setattr(sa, "save_shot_hitmap", lambda s, d: drawn.setdefault("shots", len(s)))
+
+    def no_recompute(*a, **k):
+        raise AssertionError("the run's bounces must not be recomputed")
+    monkeypatch.setattr(bd, "clip_events", no_recompute)
+    sa_dir = tmp_path / "shot_analysis"
+    sa_dir.mkdir()
+    _bounces((40, 6.0, 4.0, True), (80, 2.0, 20.0, True)).to_csv(sa_dir / "bounces.csv",
+                                                                   index=False)
+    _shots((10, 4.0, 24.0)).to_csv(sa_dir / "shots.csv", index=False)
+    before = (sa_dir / "shots.csv").read_text()
+    _generate_analysis_figures("p.csv", "c.csv", "b.csv", str(tmp_path), FPS, 0, "feet")
+    assert drawn == {"bounces": 2, "shots": 1}
+    assert (sa_dir / "shots.csv").read_text() == before

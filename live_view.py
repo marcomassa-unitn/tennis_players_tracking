@@ -755,22 +755,46 @@ def _center_window(win_name: str, w: int, h: int) -> None:
 
 # ── on-launch analysis generation ────────────────────────────────────────────────
 
-def _analysis_ready(clip_dir, shots_csv) -> bool:
-    """True if the clip's folder holds the summary figures and the shots."""
-    figures = [os.path.join(clip_dir, rel) for _, rel in _SUMMARY_FIGS]
-    return all(os.path.exists(path) for path in [*figures, shots_csv])
+def _analysis_ready(clip_dir, shots_csv, players_csv=None) -> bool:
+    """True if the clip's folder holds the shots and summary figures drawn from them.
+
+    A figure older than the CSV it shows is stale (new results unzipped over old
+    figures, a pipeline run again): the summary would not match the clip.
+    """
+    if not (shots_csv and os.path.exists(shots_csv)):
+        return False
+    sources = {
+        os.path.join("player_analysis", "heatmap_combined.png"): players_csv,
+        os.path.join("player_analysis", "zones.png"): players_csv,
+        os.path.join("shot_analysis", "shot_hitmap.png"): shots_csv,
+        os.path.join("shot_analysis", "bounce_map.png"):
+            os.path.join(clip_dir, "shot_analysis", "bounces.csv"),
+    }
+    for _, rel in _SUMMARY_FIGS:
+        fig = os.path.join(clip_dir, rel)
+        if not os.path.exists(fig):
+            return False
+        src = sources.get(rel)
+        if src and os.path.exists(src) and os.path.getmtime(src) > os.path.getmtime(fig):
+            return False
+    return True
 
 
 def _generate_analysis_figures(players_csv, court_csv, ball_csv, output_dir,
-                               fps, min_area, anchor):
-    """Regenerate the summary figures in-process, headless.
+                               fps, min_area, anchor, shots_csv=None):
+    """Draw the summary figures in-process, headless.
 
     heatmap_combined.png + zones.png (player_analysis), shot_hitmap.png
-    (shot_analysis) and bounce_map.png (bounce_detection) only — the slow minimap.gif and per-shot PNGs are skipped.
+    (shot_analysis) and bounce_map.png (bounce_detection) only — the slow
+    minimap.gif and per-shot PNGs are skipped. The bounces and shots are those of
+    the clip's folder (the run being shown, offline or real time); only when they
+    are missing are they computed from the ball track, and saved.
     Agg backend, so nothing pops up. Raises on any failure so the caller aborts
     (the figures are required for the end-of-clip summary).
     """
     from pathlib import Path
+
+    import pandas as pd
 
     from analysis import player_analysis as pa
     from analysis import shot_analysis as sa
@@ -790,14 +814,20 @@ def _generate_analysis_figures(players_csv, court_csv, ball_csv, output_dir,
     zone_df = pa._compute_zone_stats(player_data, fps)
     pa._save_zone_outputs(player_data, zone_df, pa_dir)    # -> zones.png
 
-    # --- shot analysis: shot hitmap (needs the ball CSV) ---
+    # --- bounces and shots: those of the run, else computed from the ball track ---
+    sa_dir = Path(output_dir) / "shot_analysis"
+    sa_dir.mkdir(parents=True, exist_ok=True)
+    shots_csv = shots_csv or str(sa_dir / "shots.csv")
+    bounces_csv = sa_dir / "bounces.csv"
+    if os.path.exists(shots_csv) and bounces_csv.exists():
+        save_bounce_map(pd.read_csv(bounces_csv), sa_dir)  # -> bounce_map.png
+        sa.save_shot_hitmap(pd.read_csv(shots_csv), sa_dir)  # -> shot_hitmap.png
+        return
     if not (ball_csv and os.path.exists(ball_csv)):
         raise RuntimeError(
             f"ball CSV not found ({ball_csv}); the shot hitmap can't be built.\n"
             "Run 'python tracking/ball_tracking.py' first, or launch without the "
             "summary by removing this requirement.")
-    sa_dir = Path(output_dir) / "shot_analysis"
-    sa_dir.mkdir(parents=True, exist_ok=True)
     track = sa.load_ball_track(ball_csv)
     boxes = sa.load_player_boxes(players_csv)
     conv = CourtConverter(court_csv)
@@ -805,12 +835,12 @@ def _generate_analysis_figures(players_csv, court_csv, ball_csv, output_dir,
     events = clip_events(ball_csv, boxes, conv, fps)
     events.to_csv(sa_dir / "events.csv", index=False)
     bounces = bounces_from_events(events)
-    bounces.to_csv(sa_dir / "bounces.csv", index=False)
+    bounces.to_csv(bounces_csv, index=False)
     save_bounce_map(bounces, sa_dir)                       # -> bounce_map.png
     shots = sa.analyze_shots(track, boxes, conv, fps, hand_map, events=events,
                              real_ball=sa.load_real_detections(ball_csv),
                              serves=sa.clip_serves(ball_csv, boxes, conv, fps))
-    shots.to_csv(sa_dir / "shots.csv", index=False)
+    shots.to_csv(shots_csv, index=False)
     sa.save_shot_hitmap(shots, sa_dir)                     # -> shot_hitmap.png
 
 
@@ -898,13 +928,13 @@ def run(video, players_csv, court_csv, ball_csv, min_area, anchor,
     _enable_dpi_awareness()   # before any window exists (see its docstring)
     # --- the summary figures and shots come from the clip's folder; only what is
     # missing is built, from the CSVs. Abort on failure — the summary needs them. ---
-    if _analysis_ready(output_dir, shots_csv):
+    if _analysis_ready(output_dir, shots_csv, players_csv):
         print(f"  Analysis figures: reusing those in {output_dir}")
     else:
-        print("  Generating analysis figures (heatmap, zones, shot hitmap)...")
+        print("  Drawing the analysis figures (heatmap, zones, shot hitmap, bounces)...")
         try:
             _generate_analysis_figures(players_csv, court_csv, ball_csv, output_dir,
-                                       fps_override or 30.0, min_area, anchor)
+                                       fps_override or 30.0, min_area, anchor, shots_csv)
         except Exception as e:
             raise SystemExit(
                 f"Analysis generation failed: {e}\n"
