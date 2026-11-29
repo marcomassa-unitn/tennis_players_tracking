@@ -23,7 +23,7 @@ in real time a small one that reads the motion.
 ## What's new in v2
 
 - **A real-time pipeline** ([`realtime_pipeline.py`](realtime_pipeline.py)): court,
-  players, ball, bounces and shots in one causal pass, at about 21 fps on a Kaggle
+  players, ball, bounces and shots in one causal pass, at about 23 fps on a Kaggle
   T4 and 18–26 fps on a laptop CPU, with the same output files as the offline one.
 - **A motion ball detector**: YOLO11n on 320 × 320 crops of grey + background
   differences, trained on Kaggle from the clips themselves. It finds the ball on
@@ -86,18 +86,18 @@ The demo clip (`data/input2.mp4`) is 1008 frames at 30 fps, 1080p.
 | Players | both players on 100 % of the frames, identities fixed by court half | same |
 | Ball, share of frames | 92 % (original single-pass detector: 60 %) | 92 % |
 | Ball vs 100 hand-labelled positions | precision 1.00, recall 0.93, centre error 1.2 px | precision 0.98, recall 0.92, centre error 0.9 px |
-| Bounces vs 25 hand-labelled bounces | precision 1.00, recall 0.96, median time error 0.2 frames, landing error 0.23 m | precision 0.95, recall 0.76, 0.3 frames, 0.31 m |
+| Bounces vs 25 hand-labelled bounces | precision 1.00, recall 0.96, median time error 0.2 frames, landing error 0.23 m | precision 0.95, recall 0.84, 0.3 frames, 0.29 m |
 | Shots | 25 contacts (13 near player, 12 far player), opening serve identified | 25 contacts, opening serve identified |
-| Shot type vs 23 labels | 19/23 | 21/23 |
+| Shot type vs 23 labels | 19/23 | 20/23 |
 | Movement | near player 94.8 m covered (mean 10.6 km/h, p95 29.6 km/h); far player 104.2 m (mean 11.8 km/h, p95 27.4 km/h) | |
 
 On a second labelled clip (`input3`, 14 bounces) bounces are found with precision
-and recall 1.00 in both pipelines, 0.2 frames and 0.12 m (offline) or 0.21 m (real
+and recall 1.00 in both pipelines, 0.2 frames and 0.12 m (offline) or 0.22 m (real
 time) off. Three 25 fps clips shown at 30 fps (`input15`, `input19`, `input22`)
 have 49 labelled bounces. There bounces are found with precision 0.98 and recall
-0.84 offline, and 0.96 and 0.90 on the real-time tracks, 0.3 frames and 0.27 m
-off. Before the parabolas were fitted on the real frame times, these figures were
-0.81 / 0.53 and 0.76 / 0.59. The synthetic self-tests pass: strokes 4/4, serve
+0.84 offline, and 0.94 and 0.94 in real time, 0.3 frames and 0.25–0.27 m off.
+Before the parabolas were fitted on the real frame times, these figures were
+0.81 / 0.53 offline and 0.77 / 0.61 in real time. The synthetic self-tests pass: strokes 4/4, serve
 and smash 5/5 with no false positive.
 
 ### 22 clips, real time
@@ -110,17 +110,19 @@ writing the overlay video ([`notebooks/realtime_run_kaggle.ipynb`](notebooks/rea
 | Length | 16.4 s (6.8–39.9 s), 360 s in all |
 | Court model on line pixels | 97 % (one clip 66 %, the others 96–99 %) |
 | Near / far player found | 98 % (88–100 %) / 99 % (95–100 %) of the frames |
-| Ball found | 81 % of the frames (58–98 %); offline 75 % (57–95 %) |
-| Bounces, shots | 195 bounces, 256 shots |
-| Speed | 20.7 fps (16.7–25.2), frame time 37 ms at the median |
+| Ball found | 79 % of the frames (57–98 %), 85 % of those that are not repeats (68–98 %); offline 75 % (57–95 %) |
+| Bounces, shots | 216 bounces, 254 shots |
+| Speed | 22.6 fps (19.3–26.1), frame time 33 ms at the median |
 | Delay | ball 0.5 s, bounces 1 s, shots 4 s |
 
-The ball is found on 88–98 % of the frames of the first nine clips (most of them
-used for training) and on 58–85 % of the thirteen newer ones, on other courts
+The ball is found on 90–98 % of the frames of the first nine clips (most of them
+used for training) and on 57–81 % of the thirteen newer ones, on other courts
 (clay, grass, green) and with other cameras. Eleven of those (`input12`–`input22`)
-are 25 fps footage delivered at 30 fps: one frame in six repeats the one before,
-so it carries no motion and the ball is never detected on it. Counting only the
-frames that are not repeats, the ball is found on 68–93 % of them.
+are 25 fps footage delivered at 30 fps: one frame in six repeats the one before
+and shows nothing new, so the ball detector skips it. Counting only the frames
+that are not repeats, the ball is found on 68–92 % of them. Skipping the repeats
+brought those clips from 19.6 to 22.3 fps (the other clips, from 21.8 to 22.8 fps
+between the two runs).
 
 ### Shot types against hand labels
 
@@ -131,15 +133,17 @@ finds a shot of the same player within 6 frames.
 
 | | Shots found | Type right |
 |---|---|---|
-| Real time | 79 | **65 (82 %)** |
+| Real time | 75 | **60 (80 %)** |
 | Offline | 70 | 53 (76 %) |
 
 The flight thresholds were chosen on the real-time tracks of the same four
 clips, so the real-time figure shows how well the rules fit these labels, not an
-accuracy on unseen footage. Of the 14 errors, 6 are flat shots and slices
-confused (5 slow flat shots called slices), 2 are flat shots called a lob and a
-dropshot, 4 are volleys and smashes not recognised, 2 are reversals of the ball
-near a player taken for shots.
+accuracy on unseen footage. They were chosen with the bounces of the earlier
+detector (82 % then): on the 25 fps clips more flights now end at a bounce, and
+are typed from it. Of the 15 errors, 6 are flat shots and slices confused (5
+slow flat shots called slices), 2 are flat shots called a lob, 4 are volleys and
+smashes not recognised, 2 are a slice and a dropshot taken for each other, 1 is
+a reversal of the ball near a player taken for a shot.
 
 | Combined position heatmap | Court-zone occupancy | Shot hitmap |
 |:---:|:---:|:---:|
@@ -569,7 +573,7 @@ ruff check .    # lint
 
 - **Fixed camera assumed.** Small tilts and pans are compensated, but replays and
   camera cuts must be trimmed beforehand, and the court is fitted once.
-- **Real time is not yet at video rate.** About 21 fps on a T4 for 30 fps video:
+- **Real time is not yet at video rate.** About 23 fps on a T4 for 30 fps video:
   the court-tile search while the ball is lost and the colour fallback cost the
   most. Bounces are known 1 s after they happen, shots 4 s after.
 - **Players stay in their half.** Identities come from the court half, which
@@ -607,8 +611,8 @@ ruff check .    # lint
 - **Better bounce detection: still the weakest part.** Fitting on the real
   frame times of the 25 fps clips, refitting split corners and a milder rally
   order raised the recall on their 49 labelled bounces from 0.53 to 0.84
-  offline and from 0.59 to 0.90 on the real-time tracks, with precision
-  0.96–0.98 (see [Results](#results)). A bounce is still missed when the ball
+  offline and from 0.61 to 0.94 in real time, with precision 0.94–0.98 (see
+  [Results](#results)). A bounce is still missed when the ball
   passes behind a player or the track has a gap around the landing. A bounce and
   a hit near a player are still sometimes confused, and the end of a point (ball
   into the net, picked up, bounced before the next serve) can produce bounces
