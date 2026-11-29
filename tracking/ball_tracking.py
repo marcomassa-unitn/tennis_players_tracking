@@ -60,6 +60,13 @@ from utils.background import channel_max
 from utils.background import median_stack as _median_stack
 from utils.court_converter import CourtConverter
 from utils.court_geometry import L_m, W_m
+from utils.frame_times import (
+    FrameTimes,
+    frames_csv_beside,
+    load_frame_times,
+    save_frame_times,
+    times_from_video,
+)
 from utils.paths import OUTPUT_ROOT, clip_paths
 from utils.video import check_full_read, safe_fps
 
@@ -736,6 +743,25 @@ def fill_gaps(track, fps):
     return rows
 
 
+def hold_on_repeats(rows, repeated):
+    """A repeated frame (25 fps footage shown at 30) shows the ball where the frame
+    it repeats did: its row takes that box, still flagged as filled (1).
+
+    rows as from fill_gaps; repeated: one bool per frame (FrameTimes.repeated).
+    """
+    rep = np.asarray(repeated, bool)
+    by_frame = {r[0]: r for r in rows}
+    out = []
+    for r in rows:
+        f = r[0]
+        prev = by_frame.get(f - 1)
+        if 0 <= f < len(rep) and rep[f] and prev is not None:
+            r = (f, *prev[1:5], 1)
+            by_frame[f] = r
+        out.append(r)
+    return out
+
+
 def wholeframe_track(cands, n_frames):
     """The original detector's track, rebuilt from the "frame" candidates.
 
@@ -770,6 +796,21 @@ def write_ball_csv(rows, out_csv):
                          w * h, interp])
 
 
+def _clip_times(video_path, ball_csv):
+    """The clip's repeated frames: the frames CSV beside the ball CSV, else the video."""
+    csv_path = frames_csv_beside(ball_csv)
+    if os.path.exists(csv_path):
+        return load_frame_times(csv_path)
+    if not os.path.exists(video_path):
+        return FrameTimes.identity()
+    times = times_from_video(video_path)
+    save_frame_times(times, csv_path)
+    if times.any_repeated:
+        print(f"  {int(times.repeated.sum())} repeated frames (footage at a lower frame "
+              f"rate) -> {csv_path}")
+    return times
+
+
 def track_from_candidates(candidates_csv, video_path, out_csv, wholeframe_csv=None,
                           players_csv=None, court_csv=None):
     """Stage 2: candidates CSV -> ball CSV (and the whole-frame track, if asked).
@@ -793,14 +834,18 @@ def track_from_candidates(candidates_csv, video_path, out_csv, wholeframe_csv=No
 
     track = drop_short_blob_runs(track_candidates(merged, n_frames, fps, height), blobs)
     clean = drop_outliers(track, height)
-    rows = fill_gaps(clean, fps)
+    times = _clip_times(video_path, out_csv)
+    rows = hold_on_repeats(fill_gaps(clean, fps), times.repeated)
     write_ball_csv(rows, out_csv)
+    unique = n_frames - int(times.repeated[:n_frames].sum())
     summary = {"frames": n_frames, "detected": len(clean),
                "outliers_dropped": len(track) - len(clean),
-               "interpolated": sum(r[5] for r in rows)}
+               "interpolated": sum(r[5] for r in rows), "unique_frames": unique}
     print(f"Ball found on {summary['detected']} of {n_frames} frames "
-          f"({summary['detected'] / max(n_frames, 1):.0%}), "
-          f"{summary['outliers_dropped']} outliers dropped, "
+          f"({summary['detected'] / max(n_frames, 1):.0%}"
+          + (f"; {summary['detected'] / max(unique, 1):.0%} of the {unique} not repeated"
+             if unique < n_frames else "")
+          + f"), {summary['outliers_dropped']} outliers dropped, "
           f"{summary['interpolated']} gap frames filled -> {out_csv}")
     if wholeframe_csv:
         legacy = wholeframe_track(cands, n_frames)

@@ -362,6 +362,7 @@ def step_shots(p, args, produced):
     hands = clip_hands(p["video"], args.p1_hand, args.p2_hand)
     argv = [
         "bounce_detection",
+        "--video", p["video"],
         "--ball", p["ball_csv"],
         "--players", p["players_csv"],
         "--court", p["court_csv"],

@@ -5,16 +5,20 @@ import pytest
 from analysis.bounce_detection import (
     BOUNCE_FAR,
     BOUNCE_NEAR,
+    BOUNCE_PARAMS,
     HIT_FAR,
     HIT_NEAR,
     _px_per_metre,
     detect_bounces,
     detect_events,
+    label_events,
     load_real_detections,
+    merge_split_corners,
     save_bounce_map,
 )
 from analysis.shot_analysis import FLIGHT_PARAMS, _synthetic_court_csv, shot_flight
 from utils.court_converter import CourtConverter
+from utils.frame_times import FrameTimes
 
 FPS = 30.0
 G = 9.81
@@ -168,3 +172,77 @@ def test_the_bounce_map_is_saved_even_with_no_bounces(tmp_path, rows):
                             "reliable": [True] * rows})
     save_bounce_map(bounces, tmp_path)
     assert (tmp_path / "bounce_map.png").exists()
+
+
+def _ball_at(conv, points, frames, times, seed=0, noise=1.0):
+    """Detections on the given frames, of the ball at the given (nominal) times."""
+    rng = np.random.default_rng(seed)
+    rows = []
+    for f, s_f in zip(frames, times):
+        k = next((i for i in range(len(points) - 1) if points[i][0] <= s_f < points[i + 1][0]),
+                 None)
+        if k is None:
+            continue
+        (f0, x0, y0, z0), (f1, x1, y1, z1) = points[k], points[k + 1]
+        span = (f1 - f0) / FPS
+        v0 = (z1 - z0 + 0.5 * G * span ** 2) / span
+        s = (s_f - f0) / FPS
+        r = s / span
+        u, v = _project(conv, x0 + r * (x1 - x0), y0 + r * (y1 - y0),
+                        z0 + v0 * s - 0.5 * G * s ** 2)
+        rows.append((f, u + rng.normal(0, noise), v + rng.normal(0, noise)))
+    return pd.DataFrame(rows, columns=["frame", "cx", "cy"])
+
+
+def test_footage_at_25_fps_shown_at_30_is_fitted_on_its_real_times(conv):
+    # One frame in six repeats the one before: the ball is not detected there, and
+    # the others show the ball at their real time, not at their index.
+    rep = np.arange(200) % 6 == 4
+    times = FrameTimes(rep)
+    frames = np.flatnonzero(~rep)
+    ball = _ball_at(conv, RALLY, frames, times.time(frames))
+    bounces = detect_bounces(ball, _rally_boxes(conv), conv, FPS, times=times)
+    assert len(bounces) == len(BOUNCES)
+    for row, (frame, x, y, _) in zip(bounces.itertuples(), BOUNCES):
+        assert abs(times.time([row.frame])[0] - frame) <= 1.0
+        assert np.hypot(row.x_m - x, row.y_m - y) <= 0.5
+    assert bounces["reliable"].all()
+
+
+def _split_corner(conv, up_ms):
+    """The rally's first far bounce as two junctions 3 frames apart, sharing the jump."""
+    ball = _ball(conv, RALLY, seed=3)
+    t, pts = ball["frame"].to_numpy(float), ball[["cx", "cy"]].to_numpy(float)
+    frame, x, y, _ = BOUNCES[0]
+    cx, cy = _project(conv, x, y, 0.0)
+    rows = [{"frame": frame + d, "cx": cx, "cy": cy, "x_m": x, "y_m": y,
+             "jump_up_ms": up_ms, "jump_side_ms": 0.0, "fit_gap_px": 5.0}
+            for d in (-1.5, 1.5)]
+    return t, pts, pd.DataFrame(rows)
+
+
+def test_a_corner_split_in_two_is_fitted_again_as_one(conv):
+    t, pts, junctions = _split_corner(conv, up_ms=2.0)
+    merged = merge_split_corners(t, pts, junctions, conv, FPS)
+    frame, x, y, _ = BOUNCES[0]
+    assert len(merged) == 1
+    row = merged.iloc[0]
+    assert abs(row["frame"] - frame) <= 1.0
+    assert np.hypot(row["x_m"] - x, row["y_m"] - y) <= 0.5
+    assert row["jump_up_ms"] >= BOUNCE_PARAMS["min_bounce_up_ms"]
+    assert row["fit_gap_px"] <= BOUNCE_PARAMS["reliable_gap_px"]
+
+
+def test_a_junction_that_reads_as_a_bounce_is_not_merged(conv):
+    t, pts, junctions = _split_corner(conv, up_ms=12.0)     # a bounce and a half-volley
+    assert len(merge_split_corners(t, pts, junctions, conv, FPS)) == 2
+
+
+def test_two_bounces_in_a_row_are_never_a_few_frames_apart():
+    rows = [{"frame": f, "cx": 900.0, "cy": 300.0, "x_m": 5.0, "y_m": 6.0,
+             "jump_up_ms": up, "jump_side_ms": 0.0, "fit_gap_px": 1.0}
+            for f, up in ((40.0, 12.0), (48.0, 9.0))]
+    events = label_events(pd.DataFrame(rows), {}, FPS)
+    assert list(events["event"]) == [BOUNCE_FAR]
+    far_apart = pd.DataFrame([{**rows[0]}, {**rows[1], "frame": 75.0}])
+    assert list(label_events(far_apart, {}, FPS)["event"]) == [BOUNCE_FAR, BOUNCE_FAR]

@@ -69,7 +69,7 @@ class _Fake(OnlineAnalysis):
                          every_s=1.0, event_lag_s=1.0, shot_lag_s=4.0, threaded=False)
         self.canned = events
 
-    def _work(self, ball, window, upto):
+    def _work(self, ball, window, upto, times=None):
         ev = pd.DataFrame([e for e in self.canned if e["frame"] <= upto])
         self._result = (ev if len(ev) else None, None, upto)
 

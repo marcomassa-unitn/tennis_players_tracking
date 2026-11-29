@@ -41,6 +41,7 @@ from tracking.ball_reach import BallReach
 from tracking.ball_tracking import (
     CANDIDATE_COLUMNS,
     OnlinePathDP,
+    hold_on_repeats,
     within_reach,
     write_ball_csv,
 )
@@ -54,6 +55,7 @@ from tracking.court_tracking import (
 from tracking.player_tracking import PROC_HEIGHT, PlayerTracker
 from utils.background import OnlineBackground, camera_shift
 from utils.court_converter import CourtConverter
+from utils.frame_times import RepeatWatch, frames_csv_beside, save_frame_times
 from utils.paths import clip_paths
 
 COURT_TRY_EVERY_S = 0.5    # startup: a new frame for the court fit this often...
@@ -180,7 +182,8 @@ class RealtimePipeline:
         self.overlay.set_court(H)
         if self.with_shots and self.players is not None:
             self.analysis = OnlineAnalysis(self.conv, self.src.fps, self.hands,
-                                           self.players._fill_gaps)
+                                           self.players._fill_gaps,
+                                           frame_times=self.repeats.times)
         self.timer.mark("court_ready")
 
     def _current_players(self, idx):
@@ -213,6 +216,8 @@ class RealtimePipeline:
         self.analysis = None
         self.H = None
         self.court = CourtWorker()
+        self.repeats = RepeatWatch()        # 25 fps footage delivered at 30 fps
+        self.n_repeated_skipped = 0
 
         backend = load_backend(self.model, device=self.device)
         gpu = uses_gpu(backend)
@@ -261,6 +266,7 @@ class RealtimePipeline:
                 tm = self.timer
                 with tm.stage(idx, "resize"):
                     small = cv2.resize(frame, proc, interpolation=cv2.INTER_AREA)
+                    repeated = self.repeats.push(small)
 
                 # Court: startup fit in a worker, then a check every few seconds.
                 # With clock=all the fit blocks (it counts as startup time); live, it
@@ -286,8 +292,12 @@ class RealtimePipeline:
                 # onnxruntime release the GIL); the ball uses the camera shift, the
                 # player boxes and the difference of the previous frame.
                 snap = self.bg.snapshot
+                # A repeated frame (25 fps footage at 30) shows nothing new: its
+                # candidates would not move, and the path search drops them anyway.
                 ball_job = None
-                if snap is not None and snap.full is not None:
+                if repeated:
+                    self.n_repeated_skipped += 1
+                elif snap is not None and snap.full is not None:
                     diff = self.players.last_diff if self.players is not None else None
                     ball_job = self.pool.submit(self._ball_step, idx, frame, snap, shift,
                                                 list(boxes.values()), diff)
@@ -382,6 +392,8 @@ class RealtimePipeline:
                 continue
             a, b = self.path.final[prev], self.path.final[f]
             for g in range(prev + 1, f):
+                if self.repeats.was_repeated(g):     # nothing new there to read
+                    continue
                 t = (g - prev) / (f - prev)
                 ex = (a[0] + a[2]) / 2 + t * ((b[0] + b[2]) / 2 - (a[0] + a[2]) / 2)
                 ey = (a[1] + a[3]) / 2 + t * ((b[1] + b[3]) / 2 - (a[1] + a[3]) / 2)
@@ -404,7 +416,8 @@ class RealtimePipeline:
         self.timer.mark("end")
         self.path.flush()
         os.makedirs(os.path.dirname(p["ball_csv"]), exist_ok=True)
-        write_ball_csv(self.path.rows(), p["ball_csv"])
+        times = self.repeats.times()
+        write_ball_csv(hold_on_repeats(self.path.rows(), times.repeated), p["ball_csv"])
         pd.DataFrame(candidates, columns=CANDIDATE_COLUMNS).to_csv(p["ball_candidates_csv"],
                                                                    index=False)
         live_csv = os.path.join(p["clip_dir"], "realtime", f"ball_live_{p['stem']}.csv")
@@ -412,6 +425,8 @@ class RealtimePipeline:
         pd.DataFrame(self.live_rows, columns=["frame", "cx", "cy", "interpolated"]).to_csv(
             live_csv, index=False)
         written = {"ball": p["ball_csv"], "ball_live": live_csv}
+        save_frame_times(times, frames_csv_beside(p["ball_csv"]))
+        written["frames"] = frames_csv_beside(p["ball_csv"])
         if self.players is not None:
             self.players._write_csv(self.players._fill_gaps(self.players.detections))
             written["players"] = p["players_csv"]
@@ -444,6 +459,8 @@ class RealtimePipeline:
             "ball_fallback_crops_per_frame": round(
                 self.ball.n_fallback / max(len(self.timer.frame_ms), 1), 3),
             "ball_positions_final": len(self.path.final),
+            "repeated_frames": int(times.repeated.sum()),
+            "ball_skipped_repeated": self.n_repeated_skipped,
             "ball_lag_frames": self.path.latency,
             "event_lag_s": None if self.analysis is None else self.analysis.event_lag / fps,
             "shot_lag_s": None if self.analysis is None else self.analysis.shot_lag / fps,

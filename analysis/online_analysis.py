@@ -64,14 +64,17 @@ def player_boxes(rows):
     return boxes
 
 
-def analyse_window(ball, boxes, conv, fps, hands):
-    """(events, shots) of one window, with the offline functions."""
+def analyse_window(ball, boxes, conv, fps, hands, times=None):
+    """(events, shots) of one window, with the offline functions.
+
+    times: utils.frame_times.FrameTimes of the clip so far (repeated frames).
+    """
     real = real_detections_from_frame(ball)
     if len(real) < MIN_POINTS or not boxes:
         return None, None
     track = ball_track_from_frame(ball)
     serves = detect_serves(boxes, conv, fps, detect_hits(track, boxes, fps))
-    events = detect_events(real, boxes, conv, fps, serves)
+    events = detect_events(real, boxes, conv, fps, serves, times=times)
     shots = analyze_shots(track, boxes, conv, fps, hands, events=events, real_ball=real,
                           serves=serves)
     return events, shots
@@ -82,12 +85,15 @@ class OnlineAnalysis:
 
     fill_players(detections) -> rows turns the player detections into gap-filled
     rows (PlayerTracker._fill_gaps). threaded=False runs in the caller's thread.
+    frame_times() -> FrameTimes gives the repeated frames seen so far (RepeatWatch.times).
     """
 
     def __init__(self, conv, fps, hands, fill_players, window_s=WINDOW_S, every_s=EVERY_S,
-                 event_lag_s=EVENT_LAG_S, shot_lag_s=SHOT_LAG_S, threaded=True):
+                 event_lag_s=EVENT_LAG_S, shot_lag_s=SHOT_LAG_S, threaded=True,
+                 frame_times=None):
         self.conv, self.fps, self.hands = conv, fps, hands
         self.fill_players = fill_players
+        self.frame_times = frame_times
         self.window = int(round(window_s * fps))
         self.every = max(1, int(round(every_s * fps)))
         self.event_lag = int(round(event_lag_s * fps))
@@ -109,11 +115,14 @@ class OnlineAnalysis:
                   for pid, d in detections.items()}
         return ball, window
 
-    def _work(self, ball, window, upto):
+    def _times(self):
+        return self.frame_times() if self.frame_times is not None else None
+
+    def _work(self, ball, window, upto, times=None):
         try:
             b = ball_frame(ball, self.fps)
             events, shots = analyse_window(b, player_boxes(self.fill_players(window)),
-                                           self.conv, self.fps, self.hands)
+                                           self.conv, self.fps, self.hands, times)
         except Exception as exc:          # a bad window must not stop the live run
             self.errors += 1
             if self.errors == 1:
@@ -136,13 +145,14 @@ class OnlineAnalysis:
             return self.new
         self._last_run = upto
         ball, window = self._inputs(final, detections, upto - self.window, upto)
+        times = self._times()                # taken here, in the thread that feeds it
         self.runs += 1
         if self.threaded:
-            self._worker = threading.Thread(target=self._work, args=(ball, window, upto),
+            self._worker = threading.Thread(target=self._work, args=(ball, window, upto, times),
                                             name="online-analysis", daemon=True)
             self._worker.start()
         else:
-            self._work(ball, window, upto)
+            self._work(ball, window, upto, times)
             with self._lock:
                 result, self._result = self._result, None
             self._commit(*result)
@@ -188,7 +198,7 @@ class OnlineAnalysis:
         ball, window = self._inputs(final, detections, lo, upto)
         b = ball_frame(ball, self.fps)
         events, shots = analyse_window(b, player_boxes(self.fill_players(window)),
-                                       self.conv, self.fps, self.hands)
+                                       self.conv, self.fps, self.hands, self._times())
         self.new = []
         self._commit(events, shots, upto, final=True)
 

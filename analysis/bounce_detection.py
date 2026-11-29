@@ -8,7 +8,10 @@ parabola, and an event is a corner where two parabolas meet:
   1. the real detections (never the filled gaps, which round the corners off) are
      split into the best sequence of parabolas by dynamic programming;
   2. each junction gives the meeting time, between two frames if needed (the ball
-     covers 0.5-1 m per frame at 30 fps), the meeting point and the velocity jump;
+     covers 0.5-1 m per frame at 30 fps), the meeting point and the velocity jump.
+     Where noise splits one corner into junctions a few frames apart (a short
+     parabola over the corner shares the jump out between them), the points
+     around it are fitted again with a single corner, continuous in position;
   3. physics decides what a junction can be. The ground only pushes the ball UP
      the image, and a bounce lies on the court: the homography is exact there,
      while an airborne ball projects elsewhere. A hit needs a player within reach;
@@ -17,7 +20,8 @@ parabola, and an event is a corner where two parabolas meet:
 
 Velocity jumps are in m/s (px/frame x fps / local px-per-metre), so the thresholds
 do not depend on resolution or framing. The fit tolerances are in pixels, for
-1080p footage.
+1080p footage. The parabolas are fitted against the real time of each frame:
+footage at 25 fps delivered at 30 repeats one frame in six (utils/frame_times.py).
 
 Use (from project root, after the ball and player CSVs exist):
     python analysis/bounce_detection.py --video data/input2.mp4
@@ -47,7 +51,13 @@ from analysis.shot_analysis import (
 )
 from utils.court_converter import CourtConverter
 from utils.court_geometry import NET, L_m, W_m
-from utils.paths import clip_paths
+from utils.frame_times import (
+    frame_times_beside,
+    frames_csv_beside,
+    save_frame_times,
+    times_from_video,
+)
+from utils.paths import clip_paths, clip_stem
 
 BOUNCE_PARAMS = {
     # Segmentation (pixels, for 1080p footage)
@@ -60,6 +70,12 @@ BOUNCE_PARAMS = {
     "max_hidden_s": 0.3,      # longest detection gap across a junction
     "max_fit_gap_px": 15.0,   # the two parabolas must really meet
     "reliable_gap_px": 4.0,   # ...and meet this closely for a reliable landing point
+    # One corner split into several junctions
+    "corner_merge_s": 0.14,   # junctions this close are one corner, fitted again...
+    "corner_half_s": 0.4,     # ...on the points this close to it (not past a neighbour)
+    "corner_search_s": 0.1,   # ...placed this far around the junctions at most
+    "corner_min_side": 3,     # ...with this many detections on either side
+    "huber_px": 3.0,          # ...a point farther than this from the fit weighs less
     # Labels (m/s)
     "min_jump_ms": 1.0,       # below this a junction is a perspective artefact
     "min_bounce_up_ms": 5.0,  # upward velocity jump of a bounce
@@ -67,15 +83,20 @@ BOUNCE_PARAMS = {
     "court_margin_m": 1.0,    # a bounce lies on the court, give or take this
     # Rally order
     "reward": 1.0,            # gain of labelling one more junction
-    "missed_one": 0.6,        # order cost: one event skipped (a volley, a missed hit)
-    "missed_two": 1.2,        # order cost: two events skipped
+    "missed_one": 0.4,        # order cost: one event skipped (a volley, a missed hit)
+    "missed_two": 0.8,        # order cost: two events skipped: below the reward, as a
+                              # hit is often no junction (a gap, a soft contact)
     "repeated": 0.9,          # order cost: same event twice (a second bounce)
     "new_point_s": 2.0,       # after this long the order starts over
+    "min_bounce_gap_s": 0.4,  # two bounces in a row are never closer: the ball has to
+                              # rise and fall again, or be hit and cross the net
+                              # (0.93 s at least in the 88 labelled bounces)
     "serve_tol_s": 0.2,       # a junction this close to a serve contact is the serve
 }
 
 # The rally cycle: each event is followed by the next one, wrapping around.
 RALLY_CYCLE = (HIT_NEAR, BOUNCE_FAR, HIT_FAR, BOUNCE_NEAR)
+BOUNCES = (BOUNCE_FAR, BOUNCE_NEAR)
 
 
 # ── parabola segmentation ──────────────────────────────────────────────────────
@@ -180,6 +201,94 @@ def find_junctions(t, pts, pieces, conv, fps, params=None):
                                        "jump_side_ms", "fit_gap_px"])
 
 
+def _corner_fit(t, pts, tb, params):
+    """Two parabolas meeting at time tb: p = a + b tau + c tau^2 + [tau > 0](d tau + e tau^2).
+
+    Robust least squares (Huber weights). Returns (capped cost, coefficients, RMS of
+    the points within the cap); d is the velocity jump at tb.
+    """
+    tau = t - tb
+    after = np.maximum(tau, 0.0)
+    X = np.stack([np.ones_like(tau), tau, tau * tau, after, after * after], axis=1)
+    cap, huber = params["residual_cap_px"], params["huber_px"]
+    w = np.ones(len(t))
+    for _ in range(3):
+        sw = np.sqrt(w)[:, None]
+        coef = np.linalg.lstsq(X * sw, pts * sw, rcond=None)[0]
+        r = np.linalg.norm(X @ coef - pts, axis=1)
+        w = np.where(r <= huber, 1.0, huber / np.maximum(r, 1e-9))
+    inside = r < cap
+    rms = float(np.sqrt(np.mean(r[inside] ** 2))) if inside.any() else np.inf
+    return float((np.minimum(r, cap) ** 2).sum()), coef, rms
+
+
+def _reads_as_bounce(junction, params):
+    """The physics of a bounce (see _allowed_labels), without the rally order."""
+    p = params
+    up, side = junction["jump_up_ms"], junction["jump_side_ms"]
+    margin = p["court_margin_m"]
+    return bool(-margin <= junction["x_m"] <= W_m + margin
+                and -margin <= junction["y_m"] <= L_m + margin
+                and up >= p["min_bounce_up_ms"] and abs(side) <= p["max_side_ratio"] * up)
+
+
+def merge_split_corners(t, pts, junctions, conv, fps, params=None):
+    """Junctions a few frames apart become one corner, fitted again on their points.
+
+    Only when none of them reads as a bounce on its own: a bounce and the hit right
+    after it (a half-volley) are two corners a few frames apart too.
+
+    The corner time is searched every 0.1 frame around them; the fit takes the
+    points within corner_half_s, but not those past the neighbouring junctions:
+    between two corners the ball is on one parabola, while past them it is not (a
+    bounce is often followed by a hit 0.3 s later). fit_gap_px is then the RMS
+    residual.
+    """
+    p = params or BOUNCE_PARAMS
+    if len(junctions) < 2:
+        return junctions
+    j = junctions.sort_values("frame").reset_index(drop=True)
+    f = j["frame"].to_numpy(float)
+    groups = [[0]]
+    for k in range(1, len(f)):
+        if f[k] - f[groups[-1][-1]] <= p["corner_merge_s"] * fps:
+            groups[-1].append(k)
+        else:
+            groups.append([k])
+    if all(len(g) == 1 for g in groups):
+        return j
+    centres = [f[g].mean() for g in groups]
+    half, search = p["corner_half_s"] * fps, p["corner_search_s"] * fps
+    rows = []
+    for k, g in enumerate(groups):
+        if len(g) == 1 or any(_reads_as_bounce(j.iloc[i], p) for i in g):
+            rows += [j.iloc[i].to_dict() for i in g]
+            continue
+        lo = max(centres[k] - half, centres[k - 1] + 1.0 if k else -np.inf)
+        hi = min(centres[k] + half, centres[k + 1] - 1.0 if k + 1 < len(groups) else np.inf)
+        sel = (t >= lo) & (t <= hi)
+        tt, pp = t[sel], pts[sel]
+        best = None
+        for tb in np.arange(f[g].min() - search, f[g].max() + search + 1e-9, 0.1):
+            if min((tt < tb).sum(), (tt > tb).sum()) < p["corner_min_side"]:
+                continue
+            cost, coef, rms = _corner_fit(tt, pp, tb, p)
+            if best is None or cost < best[0]:
+                best = (cost, tb, coef, rms)
+        if best is None:                 # too few points: keep the junctions as found
+            rows += [j.iloc[i].to_dict() for i in g]
+            continue
+        _, tb, coef, rms = best
+        cx, cy = coef[0]
+        x_m, y_m = conv.to_meters(cx, cy)
+        to_ms = fps / max(_px_per_metre(conv, x_m, y_m), 1e-6)
+        jump = coef[3]
+        rows.append({"frame": float(tb), "cx": cx, "cy": cy, "x_m": x_m, "y_m": y_m,
+                     "jump_up_ms": -jump[1] * to_ms, "jump_side_ms": jump[0] * to_ms,
+                     "fit_gap_px": rms})
+    return pd.DataFrame(rows, columns=j.columns)
+
+
 # ── labelling ──────────────────────────────────────────────────────────────────
 
 def _allowed_labels(junction, boxes, params):
@@ -216,6 +325,7 @@ def label_events(junctions, boxes, fps, serves=(), params=None):
 
     A serve contact forces a hit by the server. If the track shows no junction
     there, an event is added at the contact, to anchor the order that follows.
+    Two bounces in a row less than min_bounce_gap_s apart are never chained.
     """
     p = params or BOUNCE_PARAMS
     tol = p["serve_tol_s"] * fps
@@ -242,6 +352,9 @@ def label_events(junctions, boxes, fps, serves=(), params=None):
             for q in range(k):
                 dt_s = (frame - nodes[q][1]) / fps
                 for prev_label, (s, _, _) in score[q].items():
+                    if (label in BOUNCES and prev_label in BOUNCES
+                            and dt_s < p["min_bounce_gap_s"]):
+                        continue
                     value = s - _order_cost(prev_label, label, dt_s, p)
                     if value > top:
                         top, link = value, (q, prev_label)
@@ -261,19 +374,38 @@ def label_events(junctions, boxes, fps, serves=(), params=None):
 
 # ── bounces ────────────────────────────────────────────────────────────────────
 
-def detect_events(ball, boxes, conv, fps, serves=(), params=None):
-    """Hits and bounces read from the track, as a DataFrame sorted by time."""
+def detect_events(ball, boxes, conv, fps, serves=(), params=None, times=None):
+    """Hits and bounces read from the track, as a DataFrame sorted by time.
+
+    times (utils.frame_times.FrameTimes) gives the real time of each frame: the
+    parabolas are fitted against it, without the repeated frames, and the events
+    are given back as frame numbers.
+    """
     p = params or BOUNCE_PARAMS
     t = ball["frame"].to_numpy(float)
     pts = ball[["cx", "cy"]].to_numpy(float)
+    if times is not None and times.any_repeated:
+        keep = ~times.is_repeated(t)
+        t, pts = times.time(t[keep]), pts[keep]
     pieces = segment_trajectory(t, pts, fps, p)
-    return label_events(find_junctions(t, pts, pieces, conv, fps, p), boxes, fps, serves, p)
+    junctions = merge_split_corners(t, pts, find_junctions(t, pts, pieces, conv, fps, p),
+                                    conv, fps, p)
+    if times is not None and times.any_repeated and len(junctions):
+        junctions["frame"] = times.frame(junctions["frame"].to_numpy(float))
+    return label_events(junctions, boxes, fps, serves, p)
 
 
-def clip_events(ball_csv, boxes, conv, fps, params=None):
-    """detect_events on a clip's ball CSV, finding its serves first."""
+def clip_events(ball_csv, boxes, conv, fps, params=None, times=None):
+    """detect_events on a clip's ball CSV, finding its serves first.
+
+    Without `times`, the repeated frames come from the frames CSV beside the ball
+    CSV, else from the track (utils.frame_times).
+    """
     serves = clip_serves(ball_csv, boxes, conv, fps)
-    return detect_events(load_real_detections(ball_csv), boxes, conv, fps, serves, params)
+    real = load_real_detections(ball_csv)
+    if times is None:
+        times = frame_times_beside(ball_csv, real)
+    return detect_events(real, boxes, conv, fps, serves, params, times)
 
 
 def bounces_from_events(events, params=None):
@@ -288,9 +420,10 @@ def bounces_from_events(events, params=None):
                     "jump_up_ms": 1, "jump_side_ms": 1, "fit_gap_px": 1})
 
 
-def detect_bounces(ball, boxes, conv, fps, serves=(), params=None):
+def detect_bounces(ball, boxes, conv, fps, serves=(), params=None, times=None):
     """The bounces of a track, see bounces_from_events."""
-    return bounces_from_events(detect_events(ball, boxes, conv, fps, serves, params), params)
+    return bounces_from_events(detect_events(ball, boxes, conv, fps, serves, params, times),
+                               params)
 
 
 def save_bounce_map(bounces: pd.DataFrame, out_dir) -> None:
@@ -325,7 +458,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description="Find when and where the ball touches the ground")
     parser.add_argument("--video", default="data/input2.mp4",
-                        help="source video; only its name is used, for the default CSVs")
+                        help="source video: its name gives the default CSVs, and its frames "
+                             "the repeated ones (once, kept as frames_<clip>.csv)")
     parser.add_argument("--ball", default=None,
                         help="ball CSV (defaults to outputs/<video name>/ball_coordinates/ball_<video name>.csv)")
     parser.add_argument("--players", default=None,
@@ -350,7 +484,17 @@ def main() -> None:
 
     boxes = load_player_boxes(players_csv)
     conv = CourtConverter(court_csv)
-    events = clip_events(ball_csv, boxes, conv, args.fps)
+    frames_csv = frames_csv_beside(ball_csv)
+    same_clip = frames_csv.endswith(f"frames_{clip_stem(args.video)}.csv")
+    if os.path.exists(frames_csv) or not (same_clip and os.path.exists(args.video)):
+        times = frame_times_beside(ball_csv, load_real_detections(ball_csv))
+    else:                           # learnt once from the video, then kept beside the track
+        times = times_from_video(args.video)
+        save_frame_times(times, frames_csv)
+    if times.any_repeated:
+        print(f"  {int(times.repeated.sum())} repeated frames: parabolas fitted on the real "
+              f"times ({times.scale:.3f} frames per real frame)")
+    events = clip_events(ball_csv, boxes, conv, args.fps, times=times)
     bounces = bounces_from_events(events)
 
     out_dir = Path(args.output or paths["shots_dir"])

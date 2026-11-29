@@ -141,3 +141,14 @@ def test_a_stray_blob_on_the_path_is_dropped_and_a_series_is_kept():
 def test_a_short_run_of_the_detector_stays():
     track = {5: (1.0, 1.0, 5.0, 5.0)}
     assert drop_short_blob_runs(track, set()) == track
+
+
+def test_a_repeated_frame_holds_the_box_of_the_frame_it_repeats():
+    from tracking.ball_tracking import hold_on_repeats
+    rows = [(0, 0.0, 0.0, 10.0, 10.0, 0), (1, 5.0, 5.0, 15.0, 15.0, 1),
+            (2, 10.0, 10.0, 20.0, 20.0, 0), (4, 20.0, 20.0, 30.0, 30.0, 0)]
+    repeated = [False, True, False, True, False]
+    out = hold_on_repeats(rows, repeated)
+    assert out[1] == (1, 0.0, 0.0, 10.0, 10.0, 1)      # the box of frame 0, still filled
+    assert out[0] == rows[0] and out[2] == rows[2]
+    assert out[3] == rows[3]                             # frame 3 has no row to copy
