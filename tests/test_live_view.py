@@ -123,6 +123,9 @@ def test_summary_figures_older_than_their_csv_are_stale(tmp_path):
     _touch(players, 1000)
     for _, rel in figs:
         _touch(tmp_path / rel, 2000)
+    assert not _analysis_ready(str(tmp_path), str(shots), str(players))   # no marker JSON
+    for _, rel in figs[2:]:
+        _touch((tmp_path / rel).with_suffix(".json"), 2000)
     assert _analysis_ready(str(tmp_path), str(shots), str(players))
     _touch(tmp_path / "shot_analysis" / "bounces.csv", 3000)      # new results unzipped
     assert not _analysis_ready(str(tmp_path), str(shots), str(players))
@@ -152,3 +155,33 @@ def test_summary_figures_are_drawn_from_the_runs_own_csvs(tmp_path, monkeypatch)
     _generate_analysis_figures("p.csv", "c.csv", "b.csv", str(tmp_path), FPS, 0, "feet")
     assert drawn == {"bounces": 2, "shots": 1}
     assert (sa_dir / "shots.csv").read_text() == before
+
+
+def test_a_click_finds_the_marker_under_it():
+    from live_view import _CLICKABLE_FIGS, _hit_marker
+    rel_shot, rel_bounce = list(_CLICKABLE_FIGS)
+    layout = {rel_shot: (100.0, 20.0, 0.5), rel_bounce: (400.0, 20.0, 0.5)}
+    markers = {rel_shot: [(200.0, 300.0, {"frame": 50, "player_id": 1}),
+                          (220.0, 300.0, {"frame": 80, "player_id": 2})],
+               rel_bounce: [(200.0, 300.0, {"frame": 65.5})]}
+    assert _hit_marker(layout, markers, 100 + 220 * 0.5, 20 + 150) == ("shot", {"frame": 80,
+                                                                               "player_id": 2})
+    assert _hit_marker(layout, markers, 400 + 100, 20 + 150) == ("bounce", {"frame": 65.5})
+    assert _hit_marker(layout, markers, 10, 10) is None
+
+
+def test_the_inspector_draws_without_a_window(tmp_path):
+    from live_view import _event_row, _inspect_view, _save_gif, _text_panel
+    img = np.zeros((270, 480, 3), np.uint8)
+    boxes = {10: {1: (100.0, 100.0, 50.0, 100.0)}}
+    ball_rows = {9: (200, 50, 10, 10, False), 10: (210, 60, 10, 10, True)}
+    view = _inspect_view(img, 10, 0.5, 10, {10: "CONTACT"}, boxes, ball_rows, "shot")
+    assert view.shape == img.shape and view.any()
+    panel = _text_panel([">> decides", "x" * 200], 400, 200)
+    assert panel.shape == (200, 400, 3)
+    _save_gif([view, view], str(tmp_path / "a.gif"), 30.0, 0.5)
+    assert (tmp_path / "a.gif").exists()
+    shots = pd.DataFrame({"frame": [50, 80], "player_id": [1, 2], "shot_type": ["flat", "lob"]})
+    assert _event_row("shot", {"frame": 80, "player_id": 2}, shots, None)["shot_type"] == "lob"
+    bounces = pd.DataFrame({"frame": [65.5, 99.0], "x_m": [1.0, 2.0]})
+    assert _event_row("bounce", {"frame": 65.5}, None, bounces)["x_m"] == 1.0

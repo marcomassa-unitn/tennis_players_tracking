@@ -22,7 +22,9 @@ Usage (from the project root):
 
 CSV paths default to <stem>-based names under ``--output``; each is overridable.
 Keys: ``space`` / ``p`` pause and resume, ``n`` steps one frame while paused,
-``q`` closes the window.
+``q`` closes the window. When the clip ends, a click on a shot or a bounce of the
+summary's maps opens an inspector on it: the frames around it, replayed, beside why
+it was found (analysis/shot_explain.py).
 """
 
 import argparse
@@ -777,6 +779,10 @@ def _analysis_ready(clip_dir, shots_csv, players_csv=None) -> bool:
         src = sources.get(rel)
         if src and os.path.exists(src) and os.path.getmtime(src) > os.path.getmtime(fig):
             return False
+        # The maps that can be clicked need where their markers are (shot_analysis.
+        # save_marker_json); figures drawn before that are drawn again.
+        if rel in _CLICKABLE_FIGS and not os.path.exists(os.path.splitext(fig)[0] + ".json"):
+            return False
     return True
 
 
@@ -855,9 +861,12 @@ _SUMMARY_FIGS = [
     ("Bounces",          os.path.join("shot_analysis",   "bounce_map.png")),
 ]
 _SUMMARY_BG = (26, 26, 46)   # dark indigo, matches the analysis figures' bg (BGR)
+# The maps whose markers open the inspector when clicked: what each marker is.
+_CLICKABLE_FIGS = {_SUMMARY_FIGS[2][1]: "shot", _SUMMARY_FIGS[3][1]: "bounce"}
+_SUMMARY_BAR_H = 34
 
 
-def _summary_panel(title: str, img, panel_h: int, bar_h: int = 34) -> np.ndarray:
+def _summary_panel(title: str, img, panel_h: int, bar_h: int = _SUMMARY_BAR_H) -> np.ndarray:
     """One labelled summary column: title bar over the figure (or a 'not found'
     placeholder), scaled to ``panel_h`` total height."""
     fig_h = panel_h - bar_h
@@ -879,18 +888,21 @@ def _summary_panel(title: str, img, panel_h: int, bar_h: int = 34) -> np.ndarray
 
 def _show_summary_window(output_dir: str, window_name: str,
                          screen_fraction: float = SCREEN_FRACTION,
-                         panel_h: int = 660) -> bool:
+                         panel_h: int = 660):
     """Open a separate, centred window tiling heatmap | zones | hitmap | bounces.
 
-    Returns True if at least one figure was found. Missing figures become a
+    Returns (found, image shown, layout): found is True if at least one figure was
+    found; layout maps each figure's pixels to the window's, {rel: (x0, y0, scale)}
+    with shown = (x0 + px * scale, y0 + py * scale). Missing figures become a
     labelled placeholder rather than an error, so a partial pipeline still works.
     """
-    cols, found = [], False
+    cols, found, sizes = [], False, {}
     for title, rel in _SUMMARY_FIGS:
         path = os.path.join(output_dir, rel)
         img = cv2.imread(path) if os.path.exists(path) else None
         if img is not None:
             found = True
+            sizes[rel] = img.shape[:2]
         else:
             print(f"  Summary: '{title}' not found at {path} (skipped).")
         cols.append(_summary_panel(title, img, panel_h))
@@ -899,19 +911,268 @@ def _show_summary_window(output_dir: str, window_name: str,
     total_w = sum(c.shape[1] for c in cols) + gap * (len(cols) + 1)
     board = np.full((panel_h + 2 * gap, total_w, 3), _SUMMARY_BG, np.uint8)
     x = gap
-    for c in cols:
+    offsets = {}
+    for (_, rel), c in zip(_SUMMARY_FIGS, cols):
         board[gap:gap + panel_h, x:x + c.shape[1]] = c
+        offsets[rel] = x
         x += c.shape[1] + gap
 
     # Same share of the screen as the main window, whatever the screen size.
     w, h = _window_size(board.shape[1] / board.shape[0], screen_fraction)
+    k = w / board.shape[1]
     interp = cv2.INTER_AREA if w < board.shape[1] else cv2.INTER_CUBIC
     board = cv2.resize(board, (w, h), interpolation=interp)
+    fig_h = panel_h - _SUMMARY_BAR_H
+    layout = {rel: (offsets[rel] * k, (gap + _SUMMARY_BAR_H) * k, fig_h / ph * k)
+              for rel, (ph, _pw) in sizes.items()}
 
     cv2.namedWindow(window_name, cv2.WINDOW_NORMAL)
     cv2.imshow(window_name, board)
     _place_window(window_name, w, h)
-    return found
+    return found, board, layout
+
+
+# ── clicking a shot or a bounce in the summary ─────────────────────────────────
+
+def load_map_markers(output_dir) -> dict:
+    """{rel: [(px, py, marker), ...]}: the markers of the clickable maps, in pixels of
+    their PNG (shot_analysis.save_marker_json), scaled to the PNG actually saved."""
+    import json
+    out = {}
+    for rel in _CLICKABLE_FIGS:
+        png = os.path.join(output_dir, rel)
+        meta = os.path.splitext(png)[0] + ".json"
+        if not (os.path.exists(png) and os.path.exists(meta)):
+            continue
+        with open(meta) as f:
+            data = json.load(f)
+        img = cv2.imread(png)
+        if img is None:
+            continue
+        jw, jh = data.get("image") or (img.shape[1], img.shape[0])
+        sx, sy = img.shape[1] / max(jw, 1), img.shape[0] / max(jh, 1)
+        out[rel] = [(m["px"] * sx, m["py"] * sy, m) for m in data.get("markers", [])]
+    return out
+
+
+def _hit_marker(layout, markers, x, y, radius=14.0):
+    """(kind, marker) of the marker nearest the click (x, y) in the summary window,
+    within `radius` window pixels; None if the click is on none."""
+    best = None
+    for rel, items in markers.items():
+        if rel not in layout:
+            continue
+        x0, y0, scale = layout[rel]
+        for px, py, marker in items:
+            d = float(np.hypot(x0 + px * scale - x, y0 + py * scale - y))
+            if d <= radius and (best is None or d < best[0]):
+                best = (d, _CLICKABLE_FIGS[rel], marker)
+    return None if best is None else best[1:]
+
+
+def load_ball_rows(ball_csv: str) -> dict:
+    """{frame: (x, y, w, h, filled)} from the ball CSV; filled: not a detection."""
+    import pandas as pd
+    df = pd.read_csv(ball_csv)
+    filled = df["interpolated"] if "interpolated" in df.columns else np.zeros(len(df))
+    return {int(r.frame): (int(r.x), int(r.y), int(r.w), int(r.h), bool(f))
+            for r, f in zip(df.itertuples(), filled)}
+
+
+INSPECT_WIDTH = 960       # px of the video in the inspector
+INSPECT_TEXT_W = 760      # px of the text column
+INSPECT_SPANS = (15, 30)  # frames shown before and after the event (w switches)
+INSPECT_SPEEDS = (0.5, 0.25, 1.0)   # playback speed (s cycles)
+_INSPECT_FS = 0.47
+_INSPECT_ROW = 19
+_INSPECT_KEYS = "space play/pause   a/d frame   w +-15/30   s speed   g save GIF   q close"
+
+
+def _wrap(lines, width=92):
+    """Wrap the explanation lines, keeping their indent (">>" lines included)."""
+    import textwrap
+    out = []
+    for line in lines:
+        if len(line) <= width:
+            out.append(line)
+            continue
+        indent = " " * (len(line) - len(line.lstrip(" >")) + 2)
+        out += textwrap.wrap(line, width, subsequent_indent=indent) or [""]
+    return out
+
+
+def _text_panel(lines, w, h):
+    """The explanation, the deciding steps (">>") in yellow."""
+    panel = np.full((h, w, 3), _PANEL_BG, np.uint8)
+    y = 26
+    for line in _wrap(lines):
+        color = (80, 220, 255) if line.startswith(">>") else _PANEL_FG
+        if line.startswith(("Shot at", "Bounce at")):
+            color = (255, 255, 255)
+        cv2.putText(panel, line, (12, y), FONT, _INSPECT_FS, color, 1, cv2.LINE_AA)
+        y += _INSPECT_ROW
+    return panel
+
+
+def _dashed_rect(img, p0, p1, color, dash=4):
+    (x0, y0), (x1, y1) = p0, p1
+    for a, b in (((x0, y0), (x1, y0)), ((x1, y0), (x1, y1)),
+                 ((x1, y1), (x0, y1)), ((x0, y1), (x0, y0))):
+        n = max(1, int(np.hypot(b[0] - a[0], b[1] - a[1]) // dash))
+        for i in range(0, n, 2):
+            t0, t1 = i / n, min(1.0, (i + 1) / n)
+            cv2.line(img, (int(a[0] + (b[0] - a[0]) * t0), int(a[1] + (b[1] - a[1]) * t0)),
+                     (int(a[0] + (b[0] - a[0]) * t1), int(a[1] + (b[1] - a[1]) * t1)),
+                     color, 1, cv2.LINE_AA)
+
+
+def _read_frames(video, first, last, width):
+    """{frame: image resized to `width`} for first..last, and the resize factor."""
+    cap = cv2.VideoCapture(video)
+    first = max(0, first)
+    cap.set(cv2.CAP_PROP_POS_FRAMES, first)
+    frames, scale = {}, 1.0
+    for f in range(first, last + 1):
+        ok, img = cap.read()
+        if not ok:
+            break
+        scale = width / img.shape[1]
+        frames[f] = cv2.resize(img, (width, int(round(img.shape[0] * scale))),
+                               interpolation=cv2.INTER_AREA)
+    cap.release()
+    return frames, scale
+
+
+def _inspect_view(img, f, scale, center, marks, boxes, ball_rows, kind):
+    """One frame of the inspector: players, ball (dashed: not a detection), its trail,
+    the offset from the event and the event's own frames named."""
+    out = img.copy()
+    for pid, (x, y, w, h) in boxes.get(f, {}).items():
+        cv2.rectangle(out, (int(x * scale), int(y * scale)),
+                      (int((x + w) * scale), int((y + h) * scale)),
+                      _BOX_COLORS.get(pid, (0, 255, 0)), 2, cv2.LINE_AA)
+    trail = [ball_rows[g] for g in range(f - 8, f + 1) if g in ball_rows]
+    pts = [(int((b[0] + b[2] / 2) * scale), int((b[1] + b[3] / 2) * scale)) for b in trail]
+    for a, b in zip(pts[:-1], pts[1:]):
+        cv2.line(out, a, b, (0, 200, 255), 1, cv2.LINE_AA)
+    ball = ball_rows.get(f)
+    if ball is not None:
+        x, y, w, h, filled = ball
+        p0 = (int(x * scale) - 6, int(y * scale) - 6)
+        p1 = (int((x + w) * scale) + 6, int((y + h) * scale) + 6)
+        if filled:
+            _dashed_rect(out, p0, p1, (0, 255, 255))
+        else:
+            cv2.rectangle(out, p0, p1, (0, 255, 255), 2, cv2.LINE_AA)
+    label = f"frame {f}   {kind} {f - center:+d}"
+    cv2.rectangle(out, (0, 0), (out.shape[1], 30), (0, 0, 0), -1)
+    cv2.putText(out, label, (10, 21), FONT, 0.6, (255, 255, 255), 1, cv2.LINE_AA)
+    if f in marks:
+        text = marks[f]
+        (tw, _), _ = cv2.getTextSize(text, FONT_VIDEO, 0.9, 2)
+        cv2.putText(out, text, (out.shape[1] - tw - 12, 23), FONT_VIDEO, 0.9,
+                    (80, 220, 255), 2, cv2.LINE_AA)
+    return out
+
+
+def _save_gif(images, path, fps, speed):
+    """The images as a looping GIF at `speed` x real time (Pillow)."""
+    from PIL import Image
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    frames = [Image.fromarray(cv2.cvtColor(cv2.resize(im, (im.shape[1] // 2, im.shape[0] // 2),
+                                                      interpolation=cv2.INTER_AREA),
+                                           cv2.COLOR_BGR2RGB)) for im in images]
+    frames[0].save(path, save_all=True, append_images=frames[1:], loop=0,
+                   duration=int(round(1000 / (fps * speed))))
+
+
+def inspect_event(kind, row, video, boxes, ball_rows, fps, out_dir,
+                  screen_fraction=SCREEN_FRACTION):
+    """Window on one shot or bounce: the frames around it, replayed, beside why it
+    was found. Blocks until closed (q / Esc / the window's close button)."""
+    from analysis.shot_explain import explain_bounce, explain_shot
+
+    lines = explain_shot(row, fps) if kind == "shot" else explain_bounce(row, fps)
+    center = int(round(float(row["frame"])))
+    marks = {center: "CONTACT" if kind == "shot" else "BOUNCE"}
+    if kind == "shot":
+        for key, text in (("bounce_frame", "BOUNCE"), ("next_contact", "NEXT SHOT")):
+            v = row.get(key)
+            if v is not None and isinstance(v, (int, float)) and np.isfinite(v):
+                marks.setdefault(int(round(v)), text)
+    span_max = max(INSPECT_SPANS)
+    frames, scale = _read_frames(video, center - span_max, center + span_max, INSPECT_WIDTH)
+    if not frames:
+        print(f"  Inspector: no frames around {center} in {video}")
+        return
+    vid_h = next(iter(frames.values())).shape[0]
+    text_h = max(vid_h + 34, 26 + _INSPECT_ROW * (len(_wrap(lines)) + 1))
+    panel = _text_panel(lines, INSPECT_TEXT_W, text_h)
+    name = f"{kind}_{center}"
+    win = f"Inspect {kind} at frame {center}  (q: close)"
+
+    def canvas(f, span, note=""):
+        view = _inspect_view(frames[f], f, scale, center, marks, boxes, ball_rows, kind)
+        left = np.full((text_h, INSPECT_WIDTH, 3), _PANEL_BG, np.uint8)
+        left[:vid_h] = view
+        bar = f"+-{span} frames   speed x{speed}   {note or _INSPECT_KEYS}"
+        cv2.putText(left, bar, (10, vid_h + 22), FONT, 0.48, (200, 200, 200), 1, cv2.LINE_AA)
+        return np.hstack([left, panel])
+
+    span_i, speed_i = 0, 0
+    span, speed = INSPECT_SPANS[span_i], INSPECT_SPEEDS[speed_i]
+    f, playing, note = center, False, ""
+    first = canvas(f, span)
+    w, h = _window_size(first.shape[1] / first.shape[0], max(screen_fraction, 0.5))
+    cv2.namedWindow(win, cv2.WINDOW_NORMAL)
+    cv2.imshow(win, first)
+    _place_window(win, w, h)
+    while True:
+        lo, hi = max(center - span, min(frames)), min(center + span, max(frames))
+        f = min(max(f, lo), hi)
+        cv2.imshow(win, canvas(f, span, note))
+        key = cv2.waitKey(max(1, int(1000 / (fps * speed))) if playing else 50) & 0xFF
+        if cv2.getWindowProperty(win, cv2.WND_PROP_VISIBLE) < 1:
+            break
+        if key in (ord("q"), 27):
+            break
+        if key != 255:
+            note = ""
+        if key == ord(" "):
+            playing = not playing
+        elif key == ord("a"):
+            playing, f = False, f - 1
+        elif key == ord("d"):
+            playing, f = False, f + 1
+        elif key == ord("w"):
+            span_i = (span_i + 1) % len(INSPECT_SPANS)
+            span = INSPECT_SPANS[span_i]
+        elif key == ord("s"):
+            speed_i = (speed_i + 1) % len(INSPECT_SPEEDS)
+            speed = INSPECT_SPEEDS[speed_i]
+        elif key == ord("g"):
+            path = os.path.join(out_dir, "shot_analysis", "inspect", f"{name}.gif")
+            _save_gif([canvas(g, span, " ") for g in range(lo, hi + 1)], path, fps, speed)
+            note = f"saved {path}"
+            print(f"  Inspector: {note}")
+        elif playing:
+            f = lo if f >= hi else f + 1
+    cv2.destroyWindow(win)
+
+
+def _event_row(kind, marker, shots, bounces):
+    """The shots.csv / bounces.csv row of a clicked marker, as a dict (None if gone)."""
+    table = shots if kind == "shot" else bounces
+    if table is None or table.empty:
+        return None
+    if kind == "shot":
+        match = table[(table["frame"] == marker["frame"])
+                      & (table["player_id"] == marker["player_id"])]
+        if match.empty:
+            return None
+        return match.iloc[0].to_dict()
+    i = (table["frame"] - float(marker["frame"])).abs().idxmin()
+    return table.loc[i].to_dict()
 
 
 # ── playback ────────────────────────────────────────────────────────────────────
@@ -1185,15 +1446,40 @@ def run(video, players_csv, court_csv, ball_csv, min_area, anchor,
             final[mini_h:disp_h, -PANEL_W:] = cv2.resize(
                 stats, (PANEL_W, disp_h - mini_h), interpolation=cv2.INTER_AREA)
             cv2.imshow(win, _fit_to_screen(final, window_width))
-            # Separate window tiling the whole-clip analysis figures.
-            summary_win = "Clip summary  (heatmap | zones | shot hitmap | bounces)"
-            if _show_summary_window(output_dir, summary_win, screen_fraction):
+            # Separate window tiling the whole-clip analysis figures; a click on a
+            # shot or a bounce of the maps opens the inspector on it.
+            summary_win = ("Clip summary  (heatmap | zones | shot hitmap | bounces)"
+                           "  - click a shot or a bounce")
+            found, board, layout = _show_summary_window(output_dir, summary_win,
+                                                        screen_fraction)
+            if found:
                 print(f"  Summary window: heatmap + zones + shot hitmap + bounces "
                       f"(from {output_dir}).")
-            print("  Clip finished - frozen on last frame; press 'q' to quit.")
+            markers = load_map_markers(output_dir)
+            clicks = []
+            cv2.setMouseCallback(summary_win, lambda event, x, y, *_: clicks.append((x, y))
+                                 if event == cv2.EVENT_LBUTTONDOWN else None)
+            import pandas as pd
+            shots_df = (pd.read_csv(shots_csv) if shots_csv and os.path.exists(shots_csv)
+                        else None)
+            bounces_df = pd.read_csv(bounces_csv) if os.path.exists(bounces_csv) else None
+            ball_rows = load_ball_rows(ball_csv) if ball_csv and os.path.exists(ball_csv) else {}
+            print("  Clip finished - frozen on last frame; click a shot or a bounce in the "
+                  "summary to inspect it, 'q' to quit.")
             while True:
                 if cv2.waitKey(50) & 0xFF == ord("q"):
                     break
+                if not clicks:
+                    continue
+                x, y = clicks[-1]
+                clicks.clear()
+                hit = _hit_marker(layout, markers, x, y)
+                row = _event_row(*hit, shots_df, bounces_df) if hit else None
+                if row is not None:
+                    inspect_event(hit[0], row, video, boxes, ball_rows, fps, output_dir,
+                                  screen_fraction)
+                    clicks.clear()              # clicks made while it was open
+                    cv2.imshow(summary_win, board)
     finally:
         cap.release()
         cv2.destroyAllWindows()

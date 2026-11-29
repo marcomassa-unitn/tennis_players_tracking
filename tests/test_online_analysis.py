@@ -95,3 +95,11 @@ def test_the_same_event_moved_by_a_frame_is_not_committed_twice():
                  None, 84)
     assert [(e["frame"], e["event"]) for e in fake.events] == [(50.0, "bounce_near"),
                                                                (53.0, "hit_near")]
+
+
+def test_a_shot_on_a_committed_bounce_is_not_committed():
+    fake = _Fake([])
+    fake._commit(pd.DataFrame([{"frame": 249.5, "event": "bounce_far"}]), None, 300)
+    shots = pd.DataFrame([{"frame": 251, "player_id": 2}, {"frame": 270, "player_id": 1}])
+    fake._commit(None, shots, 300, final=True)
+    assert [s["frame"] for s in fake.shots] == [270]

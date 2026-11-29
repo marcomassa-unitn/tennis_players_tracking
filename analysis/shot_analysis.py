@@ -449,19 +449,26 @@ def _shot_type_features(track, conv, i: int, fps: float,
                 bb=bb, diefrac=diefrac, reach=reach)
 
 
-def classify_shot_type(feats: dict, side: str, params: dict = None) -> str:
+def classify_shot_type(feats: dict, side: str, params: dict = None, with_rule=False):
     """
     flat | slice | dropshot | lob | unknown, from the outgoing features and the
     striker's court side. First matching rule wins; "unknown" when the
     discriminating features are missing, so a bad shot never poses as a type.
+    with_rule=True returns (type, rule id), the rule ids being shape:R1_far_dropshot,
+    shape:R2a_near_lob, shape:R2b_near_slice, shape:R2c_near_flat, shape:R3_far and
+    shape:unknown.
     """
     p = params or SHOT_TYPE_PARAMS
+
+    def out(kind, rule):
+        return (kind, f"shape:{rule}") if with_rule else kind
+
     df = feats.get("diefrac")
     peak_m = feats.get("peak_m")
 
     # diefrac (and peak_m for the far split) are load-bearing; NaN -> can't classify.
     if df is None or np.isnan(df):
-        return "unknown"
+        return out("unknown", "unknown")
 
     # R1 DROPSHOT (far): path collapses in the 2nd half AND late speed is low.
     # diefrac is scale-free; the tail_m AND-gate protects a fast far-flat with a
@@ -470,7 +477,7 @@ def classify_shot_type(feats: dict, side: str, params: dict = None) -> str:
     if (side == "far" and df < p["drop_diefrac"]
             and tail_m is not None and not np.isnan(tail_m)
             and tail_m < p["drop_tail_m"]):
-        return "dropshot"
+        return out("dropshot", "R1_far_dropshot")
 
     if side == "near":
         # R2a LOB: arcs up then returns -> tiny diefrac; triple-gated (slow pace,
@@ -481,20 +488,20 @@ def classify_shot_type(feats: dict, side: str, params: dict = None) -> str:
                 and pace is not None and not np.isnan(pace) and pace < p["lob_pace"]
                 and reach is not None and not np.isnan(reach)
                 and reach < p["lob_reach"]):
-            return "lob"
+            return out("lob", "R2a_near_lob")
         # R2b NEAR SLICE: bows back, loses pace, and is not a fast drive.
         bb = feats.get("bb", 0.0)
         if (bb >= p["nslice_bb"] and df < p["nslice_diefrac"]
                 and peak_m is not None and not np.isnan(peak_m)
                 and peak_m < p["nslice_peak_m"]):
-            return "slice"
+            return out("slice", "R2b_near_slice")
         # R2c default
-        return "flat"
+        return out("flat", "R2c_near_flat")
 
     # R3 FAR: fast drive -> flat, floated -> slice.
     if peak_m is None or np.isnan(peak_m):
-        return "unknown"
-    return "flat" if peak_m >= p["far_peak_m"] else "slice"
+        return out("unknown", "unknown")
+    return out("flat" if peak_m >= p["far_peak_m"] else "slice", "R3_far")
 
 
 # ── overhead (smash) detection ─────────────────────────────────────────────────
@@ -874,6 +881,11 @@ CONTACT_PARAMS = {
     "duplicate_s": 0.6,      # closer, two shots of one player are one contact: the ball
                              # cannot reach the opponent and come back in less (volleys
                              # at the net included)
+    "on_bounce_s": 0.07,     # a contact this close to a bounce (2 frames) is not a shot:
+                             # the corner was read as the bounce, after checking what
+                             # the ball did next (bounce_detection.label_events)
+    "reply_s": 1.0,          # ...the shot is the player's next contact up to this long
+                             # after the bounce, if there is one
 }
 
 
@@ -905,6 +917,43 @@ def move_contacts_off_bounces(hits, events, fps, min_gap_s=0.5, params=None):
         if not any(k[1] == hit[1] and hit[0] - k[0] < min_gap_s * fps for k in kept):
             kept.append(hit)
     return kept, ball_at
+
+
+def no_shot_on_a_bounce(hits, events, fps, keep=(), params=None):
+    """No shot within on_bounce_s of a bounce: (hits, {moved frame: (cx, cy)}).
+
+    The events already decided that corner was a bounce, from what the ball did next
+    (a bounce must be answered by the player on its side before the ball crosses
+    over). A contact there is the bounce read again: on the striker's own side it
+    moves to the striker's hit event after the bounce, within reply_s, unless the
+    striker has another contact by then; otherwise it goes. On the other side it
+    goes. A serve or smash (`keep`) stays.
+    """
+    p = params or CONTACT_PARAMS
+    tol, reply = p["on_bounce_s"] * fps, p["reply_s"] * fps
+    bounces = events[events["event"].isin((BOUNCE_NEAR, BOUNCE_FAR))]
+    out, ball_at = [], {}
+    for f, pid, strength in hits:
+        near = bounces[(bounces["frame"] - f).abs() <= tol]
+        if near.empty or f in keep:
+            out.append((f, pid, strength))
+            continue
+        own = near[near["event"] == BOUNCE_OF_PLAYER[pid]]
+        if own.empty:
+            continue                                   # the ball is on the other side
+        t = float(own["frame"].iloc[0])
+        later = [h for h in hits if h[1] == pid and t + tol < h[0] <= t + reply]
+        if later:
+            continue                                   # that contact is the shot
+        after = events[(events["event"] == HIT_OF_PLAYER[pid])
+                       & (events["frame"] > t + tol) & (events["frame"] <= t + reply)]
+        if after.empty:
+            continue                                   # a bounce nobody hit
+        hit = after.iloc[0]
+        g = int(round(hit["frame"]))
+        out.append((g, pid, strength))
+        ball_at[g] = (float(hit["cx"]), float(hit["cy"]))
+    return sorted(out), ball_at
 
 
 def drop_unanswered_bounces(hits, real_ball, conv, fps, keep=(), params=None):
@@ -996,6 +1045,23 @@ def fill_missing_hits(hits, events, real_ball, fps, params=None):
         filled.append((f, opponent, 0.0))
         ball_at[f] = (float(turn["cx"]), float(turn["cy"]))
     return sorted(filled), ball_at
+
+
+def _inferred_off_bounces(hits, inferred, events, fps, params=None):
+    """An inferred shot (its frame a guess) lands just after a bounce it would share."""
+    p = params or CONTACT_PARAMS
+    tol = p["on_bounce_s"] * fps
+    bounce_frames = events.loc[events["event"].isin((BOUNCE_NEAR, BOUNCE_FAR)), "frame"]
+    out, moved = [], set()
+    for f, pid, strength in hits:
+        close = bounce_frames[(bounce_frames - f).abs() <= tol]
+        if f in inferred and not close.empty:
+            f = int(np.floor(close.max() + tol)) + 1
+            moved.add(f)
+        elif f in inferred:
+            moved.add(f)
+        out.append((f, pid, strength))
+    return sorted(out), moved
 
 
 def alternate_players(hits, fps, keep=(), params=None):
@@ -1153,7 +1219,8 @@ def shot_flight(contact, pid, feet_m, next_contact, events, real_ball, conv, fps
                 params=None):
     """Flight of a shot to its bounce, or None if no bounce was found.
 
-    {"time_s", "depth_m" (landing point to net), "apex_m", "speed_ms"}. The height
+    {"time_s", "depth_m" (landing point to net), "apex_m", "speed_ms", and the
+    bounce: "bounce_frame", "bounce_x_m", "bounce_y_m"}. The height
     of the ball is its distance in the image from the point below it, taken on the
     straight path from `feet_m` (the impact, when known) to the landing point;
     speed_ms is the length of that path over the flight time.
@@ -1175,7 +1242,9 @@ def shot_flight(contact, pid, feet_m, next_contact, events, real_ball, conv, fps
     return {"time_s": time_s,
             "depth_m": abs(bounce["y_m"] - NET),
             "apex_m": max(heights),
-            "speed_ms": ground_m / time_s}
+            "speed_ms": ground_m / time_s,
+            "bounce_frame": float(bounce["frame"]),
+            "bounce_x_m": float(bounce["x_m"]), "bounce_y_m": float(bounce["y_m"])}
 
 
 def air_flight(contact, feet_m, next_contact, next_feet_m, real_ball, fps, conv,
@@ -1206,48 +1275,74 @@ def lost_going_up(contact, side, box, next_contact, real_ball, conv, fps, params
     striker), and nothing is seen for lost_min_s after it; the next shot comes
     after slow_flight_s, if at all.
     """
+    return lost_going_up_values(contact, side, box, next_contact, real_ball, conv, fps,
+                                params)["lob"]
+
+
+def lost_going_up_values(contact, side, box, next_contact, real_ball, conv, fps,
+                         params=None):
+    """lost_going_up with the values it read: {"lob", "why", "rise_px", "high",
+    "unseen_s"} (None where the test stopped before measuring them).
+
+    why: next_shot_soon, few_points, not_rising, not_high, seen_again or lob.
+    """
     p = params or FLIGHT_PARAMS
+    out = {"lob": False, "why": "", "rise_px": None, "high": None, "unseen_s": None}
     if np.isfinite(next_contact) and next_contact - contact < p["slow_flight_s"] * fps:
-        return False
+        return {**out, "why": "next_shot_soon"}
     seen = real_ball[real_ball["frame"].between(contact + p["lost_from_s"] * fps,
                                                 contact + p["lost_to_s"] * fps)]
     if len(seen) < 2:
-        return False
+        return {**out, "why": "few_points"}
     last = seen.iloc[-1]
     tail = seen.tail(3)
     rise = -(tail["cy"].iloc[-1] - tail["cy"].iloc[0]) / (tail["frame"].iloc[-1] - tail["frame"].iloc[0])
+    out["rise_px"] = float(rise)
     if rise < p["lost_rise_px"]:
-        return False
+        return {**out, "why": "not_rising"}
     if side == "far":
         high = box is not None and last["cy"] < box[1]
     else:
         _, v, w = np.linalg.inv(conv._H) @ np.array([W_m / 2, 0.0, 1.0])
         high = last["cy"] < v / w
+    out["high"] = bool(high)
     if not high:
-        return False
+        return {**out, "why": "not_high"}
     later = real_ball[real_ball["frame"] > last["frame"]]["frame"]
     back = later.iloc[0] if len(later) else next_contact
-    return not np.isfinite(back) or back - last["frame"] >= p["lost_min_s"] * fps
+    unseen = (back - last["frame"]) / fps if np.isfinite(back) else np.inf
+    out["unseen_s"] = float(unseen)
+    if unseen >= p["lost_min_s"]:
+        return {**out, "lob": True, "why": "lob"}
+    return {**out, "why": "seen_again"}
 
 
-def classify_flight(flight, params=None, serve=False):
+def classify_flight(flight, params=None, serve=False, with_rule=False):
     """flat / dropshot / lob / slice from shot_flight; lob or None from air_flight.
 
     A serve is never a dropshot: it lands in the service box by the rules.
+    with_rule=True returns (type, rule id): flight:dropshot, flight:slow_lob,
+    flight:slow_slice, flight:flat, air:lob or air:none.
     """
     p = params or FLIGHT_PARAMS
+
+    def out(kind, rule):
+        return (kind, rule) if with_rule else kind
+
     if flight.get("in_air"):
         # No landing point: only a lob is told, the rest is left to the shape.
         if (flight["time_s"] >= p["slow_flight_s"] and flight["apex_m"] >= p["air_lob_apex_m"]
                 and flight["rise_m"] >= p["air_lob_rise_m"]):
-            return "lob"
-        return None
+            return out("lob", "air:lob")
+        return out(None, "air:none")
     if (not serve and flight["depth_m"] <= p["drop_depth_m"]
             and flight["speed_ms"] <= p["drop_max_speed_ms"]):
-        return "dropshot"
+        return out("dropshot", "flight:dropshot")
     if flight["speed_ms"] <= p["slow_max_speed_ms"]:
-        return "lob" if flight["apex_m"] >= p["lob_apex_m"] else "slice"
-    return "flat"
+        if flight["apex_m"] >= p["lob_apex_m"]:
+            return out("lob", "flight:slow_lob")
+        return out("slice", "flight:slow_slice")
+    return out("flat", "flight:flat")
 
 
 def _speed_to_opponent(real_ball, first, last, pid, conv, fps):
@@ -1269,16 +1364,93 @@ def is_volley(contact, pid, y_m, previous, events, real_ball, conv, fps, params=
     striker and go back, or there was no contact: a ball passing by leaves no bounce
     either.
     """
+    return is_volley_values(contact, pid, y_m, previous, events, real_ball, conv, fps,
+                            params)["volley"]
+
+
+def is_volley_values(contact, pid, y_m, previous, events, real_ball, conv, fps,
+                     params=None):
+    """is_volley with the values it read: {"volley", "why", "net_m", "bounced",
+    "in_ms", "out_ms"} (speeds towards the opponent, m/s; None where not measured).
+
+    why: no_previous_shot, same_player, far_from_net, bounced, no_reversal or volley.
+    """
     p = params or FLIGHT_PARAMS
-    if previous is None or previous[1] == pid or abs(y_m - NET) > p["volley_net_m"]:
-        return False
+    out = {"volley": False, "why": "", "net_m": float(abs(y_m - NET)), "bounced": None,
+           "in_ms": None, "out_ms": None}
+    if previous is None:
+        return {**out, "why": "no_previous_shot"}
+    if previous[1] == pid:
+        return {**out, "why": "same_player"}
+    if out["net_m"] > p["volley_net_m"]:
+        return {**out, "why": "far_from_net"}
     landed = events[(events["event"] == BOUNCE_OF_PLAYER[pid])
                     & (events["frame"] > previous[0])
                     & (events["frame"] <= contact + p["late_bounce_s"] * fps)]
     reach = p["reversal_s"] * fps
     before = _speed_to_opponent(real_ball, contact - reach, contact - 2, pid, conv, fps)
     after = _speed_to_opponent(real_ball, contact + 2, contact + reach, pid, conv, fps)
-    return landed.empty and before < 0 < after
+    out.update(bounced=not landed.empty, in_ms=float(before), out_ms=float(after))
+    if not landed.empty:
+        return {**out, "why": "bounced"}
+    if not before < 0 < after:
+        return {**out, "why": "no_reversal"}
+    return {**out, "volley": True, "why": "volley"}
+
+
+def _num(value, digits=2):
+    """A finite number rounded for the CSV, else None."""
+    if value is None:
+        return None
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return None
+    return round(v, digits) if np.isfinite(v) else None
+
+
+def _shape_columns(shape_type, feats, in_feats):
+    """The outgoing-shape verdict and its features (classify_shot_type, overhead)."""
+    return {"shape_type": shape_type,
+            "shape_diefrac": _num(feats.get("diefrac")),
+            "shape_pace": _num(feats.get("pace"), 1),
+            "shape_reach": _num(feats.get("reach"), 1), "shape_bb": _num(feats.get("bb")),
+            "shape_peak_m": _num(feats.get("peak_m"), 1),
+            "shape_tail_m": _num(feats.get("tail_m"), 1),
+            "shape_rise": _num(feats.get("rise"), 1),
+            "shape_apex_px": _num(feats.get("apex"), 1),
+            "in_vy_px": _num((in_feats or {}).get("in_vy_px"), 1)}
+
+
+def _flight_columns(flight):
+    """Which flight was measured (to a bounce or to an opponent in the air) and where."""
+    if flight is None:
+        return {"flight_kind": "", "bounce_frame": None, "bounce_x_m": None,
+                "bounce_y_m": None, "air_rise_m": None}
+    return {"flight_kind": "air" if flight.get("in_air") else "bounce",
+            "bounce_frame": _num(flight.get("bounce_frame"), 1),
+            "bounce_x_m": _num(flight.get("bounce_x_m")),
+            "bounce_y_m": _num(flight.get("bounce_y_m")),
+            "air_rise_m": _num(flight.get("rise_m"), 1)}
+
+
+def _lost_columns(lost):
+    """lost_going_up_values, flattened for the CSV."""
+    lost = lost or {}
+    high = lost.get("high")
+    return {"lost_why": lost.get("why", ""), "lost_rise_px": _num(lost.get("rise_px"), 1),
+            "lost_high": None if high is None else int(high),
+            "lost_unseen_s": _num(lost.get("unseen_s"))}
+
+
+def _volley_columns(volley):
+    """is_volley_values, flattened for the CSV."""
+    volley = volley or {}
+    bounced = volley.get("bounced")
+    return {"volley_why": volley.get("why", ""), "volley_net_m": _num(volley.get("net_m"), 1),
+            "volley_bounced": None if bounced is None else int(bounced),
+            "volley_in_ms": _num(volley.get("in_ms"), 1),
+            "volley_out_ms": _num(volley.get("out_ms"), 1)}
 
 
 def analyze_shots(track, boxes, conv, fps, hands, min_gap_s=0.5,
@@ -1336,6 +1508,7 @@ def analyze_shots(track, boxes, conv, fps, hands, min_gap_s=0.5,
     ball_at = {}
     if events is not None:
         hits, ball_at = move_contacts_off_bounces(hits, events, fps, min_gap_s)
+    moved = set(ball_at)
 
     flight_known = events is not None and real_ball is not None
     if flight_known:
@@ -1343,10 +1516,18 @@ def analyze_shots(track, boxes, conv, fps, hands, min_gap_s=0.5,
                                        {*serve_starts, *smash_frames})
         hits = keep_last_contact_on_one_side(hits, real_ball, boxes, conv, fps,
                                              {*serve_starts, *smash_frames})
-        hits, added = fill_missing_hits(hits, events, real_ball, fps)
-        ball_at.update(added)
+        hits, added_hits = fill_missing_hits(hits, events, real_ball, fps)
+        ball_at.update(added_hits)
+        hits, off_bounce = no_shot_on_a_bounce(hits, events, fps,
+                                               {*serve_starts, *smash_frames})
+        ball_at.update(off_bounce)
+        moved |= set(off_bounce)
+    else:
+        added_hits = {}
     # Within a point the players alternate: drop doubles, infer what is still missing.
     hits, inferred = alternate_players(hits, fps, {*serve_starts, *smash_frames})
+    if events is not None and inferred:
+        hits, inferred = _inferred_off_bounces(hits, inferred, events, fps)
 
     previous = None         # the last shot kept: (frame, player, impact)
     n_dropped = 0
@@ -1388,6 +1569,7 @@ def analyze_shots(track, boxes, conv, fps, hands, min_gap_s=0.5,
         side = "near" if player_y_m > NET else "far"
         stroke = ("unknown" if np.isnan(ball_cx) or is_smash
                   else classify_stroke(ball_cx, box, side, hands[pid]))
+        stroke_source = "" if stroke == "unknown" else "ball_side"
 
         # Impact on the line of the flight, after a bounce on this side.
         impact = None
@@ -1401,7 +1583,9 @@ def analyze_shots(track, boxes, conv, fps, hands, min_gap_s=0.5,
                 impact = impact_point((player_x_m, player_y_m), previous[2],
                                       (landed["x_m"], landed["y_m"]))
         if impact is not None and not is_smash:
-            stroke = stroke_from_impact(impact[0], player_x_m, side, hands[pid]) or stroke
+            from_impact = stroke_from_impact(impact[0], player_x_m, side, hands[pid])
+            if from_impact:
+                stroke, stroke_source = from_impact, "impact_line"
         impact = impact or (player_x_m, player_y_m)
         previous = (f, pid, impact)
 
@@ -1409,10 +1593,11 @@ def analyze_shots(track, boxes, conv, fps, hands, min_gap_s=0.5,
         # (the frame index is contiguous).
         i = int(f - track.index.min())
         feats = _shot_type_features(track, conv, i, fps, tp["k"], tp["w30"])
-        shot_type = classify_shot_type(feats, side, tp)
-        flight = None
+        shape_type, type_rule = classify_shot_type(feats, side, tp, with_rule=True)
+        shot_type = shape_type
+        flight, flight_rule, lost, volley = None, "", None, None
+        next_contact = hits[k + 1][0] if k + 1 < len(hits) else np.inf
         if flight_known:
-            next_contact = hits[k + 1][0] if k + 1 < len(hits) else np.inf
             flight = shot_flight(f, pid, impact, next_contact, events, real_ball, conv, fps)
             if (flight is None and not is_serve and k + 1 < len(hits)
                     and hits[k + 1][1] != pid):
@@ -1423,19 +1608,23 @@ def analyze_shots(track, boxes, conv, fps, hands, min_gap_s=0.5,
                 next_feet = conv.to_meters(*_box_feet(next_box)) if next_box else None
                 flight = air_flight(f, impact, next_f, next_feet, real_ball, fps, conv)
         if flight is not None:
-            shot_type = classify_flight(flight, serve=is_serve) or shot_type
-        if (flight_known and not (is_serve or is_smash) and shot_type != "lob"
-                and lost_going_up(f, side, box, hits[k + 1][0] if k + 1 < len(hits) else np.inf,
-                                  real_ball, conv, fps)):
-            shot_type = "lob"
-        if (flight_known and not (is_serve or is_smash) and shot_type not in ("dropshot", "lob")
-                and is_volley(f, pid, player_y_m, hits[k - 1] if k else None,
-                              events, real_ball, conv, fps)):
-            shot_type = "volley"
+            from_flight, flight_rule = classify_flight(flight, serve=is_serve, with_rule=True)
+            if from_flight:
+                shot_type, type_rule = from_flight, flight_rule
+        if flight_known and not (is_serve or is_smash) and shot_type != "lob":
+            lost = lost_going_up_values(f, side, box, next_contact, real_ball, conv, fps)
+            if lost["lob"]:
+                shot_type, type_rule = "lob", "lost_going_up"
+        if flight_known and not (is_serve or is_smash) and shot_type not in ("dropshot", "lob"):
+            volley = is_volley_values(f, pid, player_y_m, hits[k - 1] if k else None,
+                                      events, real_ball, conv, fps)
+            if volley["volley"]:
+                shot_type, type_rule = "volley", "volley"
 
         # Overhead (serve/smash): separate column; wrapped so short/missing data
         # yields "" rather than raising. Serves are already known; the ball-based
         # classifier is only asked about smashes.
+        in_feats = {}
         if is_serve or is_smash:
             overhead = "serve" if is_serve else "smash"
         else:
@@ -1447,6 +1636,10 @@ def analyze_shots(track, boxes, conv, fps, hands, min_gap_s=0.5,
 
         if is_inferred:          # the contact frame is a guess: so would be the rest
             stroke, shot_type, overhead = "unknown", "unknown", ""
+            type_rule, stroke_source = "inferred", ""
+        contact_source = ("serve" if is_serve else "smash" if is_smash
+                          else "inferred" if is_inferred else "from_flight" if f in added_hits
+                          else "moved_off_bounce" if f in moved else "ball")
 
         # CAVEAT: to_meters uses the ground homography but the ball is airborne at
         # contact, so ball_x_m/ball_y_m are indicative, not exact.
@@ -1473,6 +1666,14 @@ def analyze_shots(track, boxes, conv, fps, hands, min_gap_s=0.5,
             "impact_y_m": round(impact[1], 2),
             "ball_x_m": round(bx_m, 2), "ball_y_m": round(by_m, 2),
             "inferred": int(is_inferred),
+            # Why: the rule that decided the type, where the contact and the stroke
+            # side come from, and every value the rules read (shot_explain.py).
+            "type_rule": type_rule, "flight_rule": flight_rule,
+            "contact_source": contact_source, "stroke_source": stroke_source,
+            "next_contact": _num(next_contact, 0),
+            **_shape_columns(shape_type, feats, in_feats),
+            **_flight_columns(flight),
+            **_lost_columns(lost), **_volley_columns(volley),
         })
     if n_dropped:
         print(f"  Note: skipped {n_dropped} candidate shot(s) with an all-NaN "
@@ -1591,6 +1792,37 @@ def shot_side(stroke, overhead=""):
     return {"forehand": "F", "backhand": "B"}.get(str(stroke).strip().lower(), "?")
 
 
+def save_marker_json(fig, ax, markers, png_path, dpi, extra_artists=()):
+    """Where each marker landed in a PNG saved with bbox_inches="tight".
+
+    markers: [{"x_m", "y_m", ...}]; writes <png>.json with the size of the image and,
+    per marker, its other keys plus "px", "py" (pixels of the saved PNG), so a
+    viewer can tell which marker was clicked. Call it with the figure as saved.
+    """
+    import json
+
+    fig.canvas.draw()
+    renderer = fig.canvas.get_renderer()
+    pad = matplotlib_pad_inches()
+    box = fig.get_tightbbox(renderer, bbox_extra_artists=list(extra_artists)).padded(pad)
+    out = []
+    for m in markers:
+        dx, dy = ax.transData.transform((m["x_m"], m["y_m"]))
+        px = (dx / fig.dpi - box.x0) * dpi
+        py = (box.y1 - dy / fig.dpi) * dpi
+        out.append({**{k: v for k, v in m.items() if k not in ("x_m", "y_m")},
+                    "px": round(float(px), 1), "py": round(float(py), 1)})
+    size = [int(round(box.width * dpi)), int(round(box.height * dpi))]
+    with open(Path(png_path).with_suffix(".json"), "w") as f:
+        json.dump({"image": size, "markers": out}, f)
+
+
+def matplotlib_pad_inches():
+    import matplotlib
+    pad = matplotlib.rcParams.get("savefig.pad_inches", 0.1)
+    return 0.1 if pad in (None, "layout") else float(pad)
+
+
 def save_shot_hitmap(shots: pd.DataFrame, out_dir,
                      title: str = "Shot hitmap (player position)") -> None:
     """Plot each shot at the PLAYER's feet (meters) on the minimap: colour for the
@@ -1621,7 +1853,7 @@ def save_shot_hitmap(shots: pd.DataFrame, out_dir,
     ax.set_facecolor("#1a1a2e")
     ax.patch.set_visible(True)
 
-    present_cats, present_players = [], []
+    present_cats, present_players, markers = [], [], []
     for r in shots.itertuples():
         xm = getattr(r, "player_x_m", float("nan"))
         ym = getattr(r, "player_y_m", float("nan"))
@@ -1636,6 +1868,8 @@ def save_shot_hitmap(shots: pd.DataFrame, out_dir,
                    edgecolors="white", linewidths=0.9, zorder=5, alpha=0.95)
         ax.text(xm, ym, shot_side(getattr(r, "stroke", None), overhead), color="white",
                 fontsize=7, fontweight="bold", ha="center", va="center", zorder=6)
+        markers.append({"x_m": float(xm), "y_m": float(ym), "frame": int(r.frame),
+                        "player_id": pid})
         if cat not in present_cats:
             present_cats.append(cat)
         if pid not in present_players:
@@ -1682,6 +1916,7 @@ def save_shot_hitmap(shots: pd.DataFrame, out_dir,
     fig.savefig(path, dpi=140, bbox_inches="tight",
                 bbox_extra_artists=(leg1, leg2),
                 facecolor=fig.get_facecolor())
+    save_marker_json(fig, ax, markers, path, 140, (leg1, leg2))   # clickable in live_view
     plt.close(fig)
     print(f"  Saved: {path}")
 

@@ -28,6 +28,9 @@ import pandas as pd
 
 from analysis.bounce_detection import bounces_from_events, detect_events
 from analysis.shot_analysis import (
+    BOUNCE_FAR,
+    BOUNCE_NEAR,
+    CONTACT_PARAMS,
     analyze_shots,
     ball_track_from_frame,
     detect_hits,
@@ -73,8 +76,9 @@ def analyse_window(ball, boxes, conv, fps, hands, times=None):
     if len(real) < MIN_POINTS or not boxes:
         return None, None
     track = ball_track_from_frame(ball)
-    serves = detect_serves(boxes, conv, fps, detect_hits(track, boxes, fps))
-    events = detect_events(real, boxes, conv, fps, serves, times=times)
+    contacts = detect_hits(track, boxes, fps)
+    serves = detect_serves(boxes, conv, fps, contacts)
+    events = detect_events(real, boxes, conv, fps, serves, times=times, contacts=contacts)
     shots = analyze_shots(track, boxes, conv, fps, hands, events=events, real_ball=real,
                           serves=serves)
     return events, shots
@@ -163,11 +167,19 @@ class OnlineAnalysis:
         return any(abs(c["frame"] - row["frame"]) <= DEDUP_FRAMES and c[key] == row[key]
                    for c in committed)
 
+    def _on_a_bounce(self, shot):
+        tol = CONTACT_PARAMS["on_bounce_s"] * self.fps
+        return any(e["event"] in (BOUNCE_NEAR, BOUNCE_FAR) and abs(e["frame"] - shot["frame"]) <= tol
+                   for e in self.events)
+
     def _commit(self, events, shots, upto, final=False):
         """Commit the rows between the last boundary and the new one.
 
         Rows before the last boundary were decided by an earlier run (with more
-        context on their left), so later runs cannot add to them.
+        context on their left), so later runs cannot add to them. Bounces are final
+        before the shots around them (event_lag < shot_lag): a shot of a later run
+        that lands on a committed bounce is that bounce read again, and is not
+        committed (shot_analysis.no_shot_on_a_bounce, across runs).
         """
         ev_upto = upto if final else upto - self.event_lag
         sh_upto = upto if final else upto - self.shot_lag
@@ -177,6 +189,8 @@ class OnlineAnalysis:
             if rows is None or not len(rows):
                 continue
             for r in rows.to_dict("records"):
+                if kind == "shot" and self._on_a_bounce(r):
+                    continue
                 if lo - DEDUP_FRAMES < r["frame"] <= hi and not self._seen(table, r, key):
                     table.append(r)
                     self.new.append((kind, r))

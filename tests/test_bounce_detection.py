@@ -246,3 +246,42 @@ def test_two_bounces_in_a_row_are_never_a_few_frames_apart():
     assert list(events["event"]) == [BOUNCE_FAR]
     far_apart = pd.DataFrame([{**rows[0]}, {**rows[1], "frame": 75.0}])
     assert list(label_events(far_apart, {}, FPS)["event"]) == [BOUNCE_FAR, BOUNCE_FAR]
+
+
+def _corner(frame, cx, cy, up=12.0):
+    return {"frame": frame, "cx": cx, "cy": cy, "x_m": 5.0, "y_m": 6.0, "jump_up_ms": up,
+            "jump_side_ms": 0.0, "fit_gap_px": 1.0}
+
+
+def _box_around(cx, cy, w=60, h=150):
+    return (cx - w / 2, cy - h / 2, w, h)
+
+
+def test_a_bounce_the_opponent_plays_next_was_the_players_hit():
+    # A corner on the far side, by the far player, then the near player's hit: the
+    # far player must have hit the ball first, so with no contact of theirs after
+    # the corner it was their hit.
+    corners = pd.DataFrame([_corner(40.0, 900.0, 300.0), _corner(75.0, 600.0, 700.0)])
+    boxes = {f: {2: _box_around(900.0, 300.0), 1: _box_around(600.0, 700.0)}
+             for f in range(30, 90)}
+    seen = np.arange(30.0, 90.0)
+    assert list(label_events(corners, boxes, FPS, seen=seen)["event"]) == [HIT_FAR, HIT_NEAR]
+
+
+def _bounce_then_near_hit(seen, contacts=()):
+    """A corner only a bounce can be (the far player stands away), then a near hit."""
+    corners = pd.DataFrame([_corner(40.0, 900.0, 300.0), _corner(75.0, 600.0, 700.0)])
+    boxes = {f: {2: _box_around(300.0, 250.0), 1: _box_around(600.0, 700.0)}
+             for f in range(30, 90)}
+    return list(label_events(corners, boxes, FPS, seen=seen, contacts=contacts)["event"])
+
+
+def test_a_bounce_crossed_over_needs_the_players_hit_after_it():
+    seen = np.arange(30.0, 90.0)
+    assert _bounce_then_near_hit(seen) != [BOUNCE_FAR, HIT_NEAR]
+    assert _bounce_then_near_hit(seen, [(52, 2, 1.0)]) == [BOUNCE_FAR, HIT_NEAR]
+
+
+def test_a_hit_hidden_in_a_gap_keeps_the_bounce():
+    seen = np.r_[np.arange(30.0, 46.0), np.arange(52.0, 90.0)]       # lost 46-51
+    assert _bounce_then_near_hit(seen) == [BOUNCE_FAR, HIT_NEAR]

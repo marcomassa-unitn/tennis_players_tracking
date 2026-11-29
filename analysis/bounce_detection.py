@@ -16,7 +16,11 @@ parabola, and an event is a corner where two parabolas meet:
      the image, and a bounce lies on the court: the homography is exact there,
      while an airborne ball projects elsewhere. A hit needs a player within reach;
   4. the rally order (hit, bounce on the other side, hit, ...) picks the labels,
-     which is what tells a near bounce from the near hit that follows it.
+     which is what tells a near bounce from the near hit that follows it. What the
+     ball does next settles the rest: after a bounce on one side the player there
+     must hit it before the ball can reach the other side, so a "bounce" followed
+     by the opponent's events, with no other corner by that player in between, was
+     that player's hit.
 
 Velocity jumps are in m/s (px/frame x fps / local px-per-metre), so the thresholds
 do not depend on resolution or framing. The fit tolerances are in pixels, for
@@ -45,9 +49,12 @@ from analysis.shot_analysis import (
     _ball_near_player,
     _nearest_box,
     _px_per_metre,
-    clip_serves,
+    detect_hits,
+    detect_serves,
+    load_ball_track,
     load_player_boxes,
     load_real_detections,
+    save_marker_json,
 )
 from utils.court_converter import CourtConverter
 from utils.court_geometry import NET, L_m, W_m
@@ -88,6 +95,11 @@ BOUNCE_PARAMS = {
                               # hit is often no junction (a gap, a soft contact)
     "repeated": 0.9,          # order cost: same event twice (a second bounce)
     "new_point_s": 2.0,       # after this long the order starts over
+    "reply_from_s": 0.1,      # after a bounce, the hit is a corner or a contact near
+    "reply_s": 1.0,           # ...that player from this long after it up to this long
+                              # (0.47 s in the median, 1.23 s at most in 45 labelled ones)...
+    "reply_unseen": 0.5,      # ...unless the ball is seen on less than this share of it,
+    "reply_gap_s": 0.13,      # ...or is lost this long in it: the hit may be hidden there
     "min_bounce_gap_s": 0.4,  # two bounces in a row are never closer: the ball has to
                               # rise and fall again, or be hit and cross the net
                               # (0.93 s at least in the 88 labelled bounces)
@@ -320,12 +332,48 @@ def _order_cost(prev, cur, dt_s, params):
     return (p["repeated"], 0.0, p["missed_one"], p["missed_two"])[step]
 
 
-def label_events(junctions, boxes, fps, serves=(), params=None):
+PLAYER_OF_BOUNCE = {BOUNCE_NEAR: 1, BOUNCE_FAR: 2}
+SAME_SIDE = {BOUNCE_NEAR: (HIT_NEAR, BOUNCE_NEAR), BOUNCE_FAR: (HIT_FAR, BOUNCE_FAR)}
+
+
+def _reply_seen(junction, junctions, boxes, fps, seen, params, contacts=()):
+    """True if the player on a bounce's side can have hit the ball after it.
+
+    That hit is another corner of the path near that player, or a contact of theirs
+    (shot_analysis.detect_hits: the ball turning back by them; a hit is not always a
+    sharp corner), between reply_from_s and reply_s after the bounce. With the ball
+    seen on less than reply_unseen of that time, or lost reply_gap_s at once, nothing
+    tells: the hit may be hidden, and the bounce stands.
+    """
+    p = params
+    pid = PLAYER_OF_BOUNCE[junction["label"]]
+    lo, hi = junction["frame"] + p["reply_from_s"] * fps, junction["frame"] + p["reply_s"] * fps
+    if any(c_pid == pid and lo < f <= hi for f, c_pid, *_ in contacts):
+        return True
+    if seen is not None:
+        inside = seen[(seen > lo) & (seen <= hi)]
+        if len(inside) < p["reply_unseen"] * (hi - lo):
+            return True
+        if np.diff(np.r_[lo, inside, hi]).max() - 1 >= p["reply_gap_s"] * fps:
+            return True
+    for r in junctions.itertuples():
+        if lo < r.frame <= hi:
+            box = _nearest_box(boxes, int(round(r.frame)), pid)
+            if box is not None and _ball_near_player((r.cx, r.cy), box):
+                return True
+    return False
+
+
+def label_events(junctions, boxes, fps, serves=(), params=None, seen=None, contacts=()):
     """Label the junctions with the best rally order; returns the events found.
 
     A serve contact forces a hit by the server. If the track shows no junction
     there, an event is added at the contact, to anchor the order that follows.
-    Two bounces in a row less than min_bounce_gap_s apart are never chained.
+    Two bounces in a row less than min_bounce_gap_s apart are never chained. After
+    a bounce the ball can reach the other side only if the player there hit it: a
+    bounce is followed by an event of the other side only when the path shows a
+    corner or a contact (`contacts`, (frame, player, ...)) by that player after it
+    (_reply_seen; `seen`, the frames with the ball, tells where it could not be seen).
     """
     p = params or BOUNCE_PARAMS
     tol = p["serve_tol_s"] * fps
@@ -343,6 +391,13 @@ def label_events(junctions, boxes, fps, serves=(), params=None):
         if contact not in served:
             nodes.append((None, float(contact), [HIT_OF_PLAYER[pid]]))
     nodes.sort(key=lambda node: node[1])
+    # Whether the player can have hit the ball after each node read as a bounce.
+    replied = {}
+    for k, (row, frame, labels) in enumerate(nodes):
+        for label in labels:
+            if label in SAME_SIDE and row is not None:
+                replied[k, label] = _reply_seen({"frame": frame, "label": label},
+                                                junctions, boxes, fps, seen, p, contacts)
 
     # Best chain of labelled junctions: a junction may be left out for free.
     score = [{} for _ in nodes]     # label -> (score, previous node, previous label)
@@ -355,6 +410,10 @@ def label_events(junctions, boxes, fps, serves=(), params=None):
                     if (label in BOUNCES and prev_label in BOUNCES
                             and dt_s < p["min_bounce_gap_s"]):
                         continue
+                    if (prev_label in SAME_SIDE and label not in SAME_SIDE[prev_label]
+                            and dt_s <= p["new_point_s"]
+                            and not replied.get((q, prev_label), True)):
+                        continue        # the ball crossed over unhit: no bounce there
                     value = s - _order_cost(prev_label, label, dt_s, p)
                     if value > top:
                         top, link = value, (q, prev_label)
@@ -374,12 +433,13 @@ def label_events(junctions, boxes, fps, serves=(), params=None):
 
 # ── bounces ────────────────────────────────────────────────────────────────────
 
-def detect_events(ball, boxes, conv, fps, serves=(), params=None, times=None):
+def detect_events(ball, boxes, conv, fps, serves=(), params=None, times=None, contacts=()):
     """Hits and bounces read from the track, as a DataFrame sorted by time.
 
     times (utils.frame_times.FrameTimes) gives the real time of each frame: the
     parabolas are fitted against it, without the repeated frames, and the events
-    are given back as frame numbers.
+    are given back as frame numbers. contacts: the ball turning back by a player
+    (shot_analysis.detect_hits), evidence of a hit after a bounce (label_events).
     """
     p = params or BOUNCE_PARAMS
     t = ball["frame"].to_numpy(float)
@@ -392,7 +452,8 @@ def detect_events(ball, boxes, conv, fps, serves=(), params=None, times=None):
                                     conv, fps, p)
     if times is not None and times.any_repeated and len(junctions):
         junctions["frame"] = times.frame(junctions["frame"].to_numpy(float))
-    return label_events(junctions, boxes, fps, serves, p)
+    return label_events(junctions, boxes, fps, serves, p, seen=ball["frame"].to_numpy(float),
+                        contacts=contacts)
 
 
 def clip_events(ball_csv, boxes, conv, fps, params=None, times=None):
@@ -401,11 +462,12 @@ def clip_events(ball_csv, boxes, conv, fps, params=None, times=None):
     Without `times`, the repeated frames come from the frames CSV beside the ball
     CSV, else from the track (utils.frame_times).
     """
-    serves = clip_serves(ball_csv, boxes, conv, fps)
+    contacts = detect_hits(load_ball_track(ball_csv), boxes, fps)
+    serves = detect_serves(boxes, conv, fps, contacts)
     real = load_real_detections(ball_csv)
     if times is None:
         times = frame_times_beside(ball_csv, real)
-    return detect_events(real, boxes, conv, fps, serves, params, times)
+    return detect_events(real, boxes, conv, fps, serves, params, times, contacts)
 
 
 def bounces_from_events(events, params=None):
@@ -450,6 +512,10 @@ def save_bounce_map(bounces: pd.DataFrame, out_dir) -> None:
     ax.set_title("Bounces (grey: uncertain landing point)", color="white")
     path = Path(out_dir) / "bounce_map.png"
     fig.savefig(path, dpi=140, bbox_inches="tight", facecolor=fig.get_facecolor())
+    save_marker_json(fig, ax, [{"x_m": float(r.x_m), "y_m": float(r.y_m),
+                                "frame": float(r.frame), "order": k}
+                               for k, r in enumerate(bounces.itertuples(), start=1)],
+                     path, 140)                                 # clickable in live_view
     plt.close(fig)
     print(f"  Saved: {path}")
 

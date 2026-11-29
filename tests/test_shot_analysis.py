@@ -447,3 +447,57 @@ def test_two_points_keep_their_shots():
     from analysis.shot_analysis import alternate_players
     hits = [(100, 1, 2.0), (400, 1, 2.0)]                      # 10 s apart: a new point
     assert alternate_players(hits, 30.0) == (hits, set())
+
+
+def test_the_rule_that_decides_the_type_is_named():
+    from analysis.shot_analysis import classify_shot_type
+
+    def flight(time_s, depth_m, apex_m, ground_m=20.0):
+        return {"time_s": time_s, "depth_m": depth_m, "apex_m": apex_m,
+                "speed_ms": ground_m / time_s}
+
+    cases = [(flight(0.8, 9.0, 1.4), "flight:flat"), (flight(1.3, 3.0, 2.3, 15.0), "flight:dropshot"),
+             (flight(1.0, 9.0, 2.0), "flight:slow_slice"), (flight(1.0, 9.0, 2.6), "flight:slow_lob")]
+    for f, rule in cases:
+        assert classify_flight(f, with_rule=True) == (classify_flight(f), rule)
+    air = {"in_air": True, "time_s": 0.5, "apex_m": 1.0, "rise_m": 0.2}
+    assert classify_flight(air, with_rule=True) == (None, "air:none")
+    far_fast = {"diefrac": 0.9, "peak_m": 45.0, "tail_m": 30.0}
+    assert classify_shot_type(far_fast, "far", with_rule=True) == ("flat", "shape:R3_far")
+    assert classify_shot_type(far_fast, "far") == "flat"
+    assert classify_shot_type({"diefrac": np.nan}, "near", with_rule=True) == (
+        "unknown", "shape:unknown")
+
+
+def test_the_volley_and_lob_tests_give_their_values(conv):
+    from analysis.shot_analysis import is_volley_values, lost_going_up_values
+    ball = _comes_and_goes(conv, 120)
+    v = is_volley_values(120, 1, NET + 3.0, (90, 2), _bounce_at(90, BOUNCE_FAR), ball, conv, 30.0)
+    assert v["volley"] and v["why"] == "volley" and v["in_ms"] < 0 < v["out_ms"]
+    far = is_volley_values(120, 1, L_m, (90, 2), _bounce_at(10, BOUNCE_NEAR), ball, conv, 30.0)
+    assert not far["volley"] and far["why"] == "far_from_net"
+    soon = lost_going_up_values(120, "near", None, 125, ball, conv, 30.0)
+    assert not soon["lob"] and soon["why"] == "next_shot_soon"
+
+
+def test_no_shot_on_a_bounce():
+    from analysis.shot_analysis import HIT_NEAR, no_shot_on_a_bounce
+
+    def ev(*rows):
+        return pd.DataFrame(rows, columns=["frame", "event", "cx", "cy"])
+
+    own = ev((100.5, BOUNCE_NEAR, 600.0, 700.0))
+    # Nothing after the bounce: a bounce nobody hit, no shot.
+    assert no_shot_on_a_bounce([(100, 1, 1.0)], own, 30.0)[0] == []
+    # The player's hit event after it: the shot moves there.
+    hits, ball_at = no_shot_on_a_bounce(
+        [(100, 1, 1.0)], pd.concat([own, ev((115.2, HIT_NEAR, 610.0, 650.0))]), 30.0)
+    assert hits == [(115, 1, 1.0)] and ball_at[115] == (610.0, 650.0)
+    # Another contact of the player after it: that one is the shot.
+    assert no_shot_on_a_bounce([(100, 1, 1.0), (112, 1, 0.5)], own, 30.0)[0] == [(112, 1, 0.5)]
+    # A bounce on the other side: the ball is not at this player.
+    far = ev((99.5, BOUNCE_FAR, 900.0, 300.0))
+    assert no_shot_on_a_bounce([(100, 1, 1.0)], far, 30.0)[0] == []
+    # A serve stays, and a contact 3 frames from the bounce is a shot.
+    assert no_shot_on_a_bounce([(100, 1, 1.0)], own, 30.0, keep={100})[0] == [(100, 1, 1.0)]
+    assert no_shot_on_a_bounce([(104, 1, 1.0)], own, 30.0)[0] == [(104, 1, 1.0)]

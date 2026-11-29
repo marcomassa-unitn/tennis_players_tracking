@@ -72,7 +72,7 @@ in real time a small one that reads the motion.
 - **Engineered as a pipeline.** Each pipeline runs with one command, headless,
   and stages pass data through a stable CSV contract. It ships an annotation
   tool, an evaluation against hand labels, Kaggle notebooks for the GPU work,
-  195 unit tests and CI.
+  213 unit tests and CI.
 
 ## Results
 
@@ -264,12 +264,21 @@ the other over the whole clip; the real-time one runs them frame by frame (see
    near hit that follows it. Skipping an event in the order costs less than
    labelling one gains, because a hit often leaves no junction (a gap, a soft
    contact). Two bounces in a row are never less than 0.4 s apart: the ball has
-   to rise and fall again, or be hit back over the net.
+   to rise and fall again, or be hit back over the net. What the ball does next
+   settles a corner by a player: after a bounce on one side the player there must
+   hit the ball before it reaches the other side. A "bounce" followed by the
+   opponent's shot or bounce, with no corner or contact of that player in the next
+   second (0.47 s in the median, at most 1.23 s in 45 labelled bounces), was that
+   player's hit. Where the ball is lost in that second the bounce stands, since the
+   hit may be hidden there.
 7. **Shot analysis** ([`analysis/shot_analysis.py`](analysis/shot_analysis.py)).
    - **Contacts.** Persistent reversals of the vertical velocity and acceleration
      peaks of the ball, kept only when the ball is near a player. A contact on a
      bounce of the striker's own side moves to the hit after it, and a contact must
-     send the ball towards the opponent.
+     send the ball towards the opponent. No shot lies within 2 frames of a bounce:
+     the bounce was checked against what the ball did next, so such a contact moves
+     to the striker's next contact or hit within a second, and without one it goes
+     (a bounce nobody hit, as at the end of a point).
    - **The players alternate.** Two shots of one player less than 0.6 s apart are
      one contact counted twice. Further apart, the opponent's shot in between was
      missed and is added, from the events or from where the ball turned back,
@@ -312,6 +321,23 @@ bounces numbered as they happen. The ball moves there on its path over the groun
 from each contact to each bounce, since an airborne ball cannot be projected. At
 the end it shows the whole-clip heatmap, zones, shot hitmap and bounces.
 
+A click on a shot or a bounce of those maps opens an **inspector** on it. On the
+left it replays the frames around the event, 15 or 30 before and after (`w`),
+at half speed (`s` changes it), with the player and ball boxes (dashed: no
+detection on that frame). The contact, the bounce and the next shot are named on
+their frames. On the right it shows why the event was found: every rule that
+looked at the shot, with the value it read, its threshold and its verdict, the
+deciding one marked with `>>`. It covers the shape after the contact, the flight
+to the bounce or to the opponent, the lob lost going up, the volley, the overhead
+and the stroke side. For a bounce it shows the corner of the ball's path against
+the bounce thresholds. `g` saves the replay as a GIF in
+`shot_analysis/inspect/`. The same values are columns of `shots.csv`
+(`type_rule`, `shape_*`, `flight_kind`, `bounce_frame`, `lost_*`, `volley_*`,
+…), ready to be plotted against the labels. Results written before these columns
+existed get them with `shot_explain.py --enrich`: the shots are analysed again on
+the run's own ball track, players and bounces (no GPU), the run's decisions are
+kept, and a note marks the shots the analysis done again sees differently.
+
 ## Real time
 
 <p align="center">
@@ -347,7 +373,12 @@ untracked. `--court` and `--background` take known ones.
    differences) is not read: nothing moved there.
 3. **Bounces and shots**: the offline functions run every second on the last 10 s
    in a worker thread. A bounce is committed once it is 1 s old, a shot once it is
-   4 s old.
+   4 s old, and never on a committed bounce. This stage reads only the final ball
+   positions and the player detections, which the run saves: after a change to
+   the rules, [`realtime/replay_analysis.py`](realtime/replay_analysis.py) runs it
+   again on a finished run, frame by frame, without the detector or a GPU. Done
+   with the code of a Kaggle run, it gave back its 216 bounces and 253 of its 254
+   shots (there a window is skipped while the one before is still running).
 4. **Overlay** (`--display`, `--video-out`): boxes, ball trail, events, and the
    time each stage takes.
 
@@ -498,6 +529,10 @@ python analysis/player_analysis.py  --video data/input2.mp4 [--no-animation]
 python utils/frame_times.py         --video data/input15.mp4   # repeated frames (also found on the way)
 python analysis/bounce_detection.py --video data/input2.mp4
 python analysis/shot_analysis.py    --video data/input2.mp4    # hands from ground_truth/hands.csv
+python analysis/shot_explain.py     --video data/input2.mp4 --frame 116   # why a shot got its type
+python analysis/shot_explain.py     --video data/input2.mp4 --all [--realtime | --bounces]
+python analysis/shot_explain.py     --video data/input2.mp4 --realtime --enrich   # add the why to an older run
+python realtime/replay_analysis.py  --video data/input2.mp4   # real-time bounces and shots again, no GPU
 
 # 3. Motion estimation
 python motion_estimation/optical_flow.py   --frames 200
