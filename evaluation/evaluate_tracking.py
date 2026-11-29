@@ -32,6 +32,15 @@ Usage (from project root):
         --bounce-gt   ground_truth/bounce_input2_gt.csv \\
         --bounce-pred outputs/input2/shot_analysis/bounces.csv \\
         --court       outputs/input2/court_coordinates/input2_court.csv
+
+Bounces against the shot labels (--bounce-from-shots, annotate.py shots), for the
+clips with no bounce labels: between two labelled shots less than 2.5 s apart the
+ball must bounce exactly once on the receiver's side, unless the second is a
+volley or a smash. A weaker check than --bounce-gt: it says nothing about where
+or exactly when.
+
+    python evaluation/evaluate_tracking.py --video data/input15.mp4 \\
+        --bounce-from-shots ground_truth/shots_input15_gt.csv
 """
 
 import argparse
@@ -437,6 +446,72 @@ def evaluate_bounces(gt_path, pred_path, tolerance, court_path, out_dir):
     return summary
 
 
+# ── bounces against the shot labels ───────────────────────────────────────────
+
+IN_THE_AIR = ("volley", "smash")
+
+
+def bounces_between_shots(shots_gt, bounces, max_gap_s=2.5, fps=30.0, late=2):
+    """Check the bounces against the labelled shots (see the module docstring).
+
+    shots_gt: rows (frame, player_id, label); bounces: rows (frame, side).
+    A bounce up to `late` frames after the next shot still counts (the label marks
+    the stroke, the contact can follow). Returns (summary, rows).
+    """
+    shots = sorted((int(f), int(pid), str(label)) for f, pid, label in shots_gt
+                   if label != "not_a_shot")
+    rows = []
+    for (a, pid, _), (b, _, label) in zip(shots[:-1], shots[1:]):
+        if b - a > max_gap_s * fps:
+            continue
+        side = "far" if pid == 1 else "near"         # where the receiver stands
+        inside = [(f, s) for f, s in bounces if a < f < b + late]
+        there = sum(s == side for f, s in inside)
+        if label in IN_THE_AIR:
+            outcome = "ok" if not there else "bounce_before_volley"
+        else:
+            outcome = {0: "missed", 1: "ok"}.get(there, "extra")
+        rows.append([a, b, label, side, there, len(inside) - there, outcome])
+    expected = [r for r in rows if r[2] not in IN_THE_AIR]
+    count = lambda rs, o: sum(r[6] == o for r in rs)   # noqa: E731
+    return {
+        "expected": len(expected),
+        "ok": count(expected, "ok"),
+        "missed": count(expected, "missed"),
+        "extra": count(expected, "extra"),
+        "in_the_air": len(rows) - len(expected),
+        "bounce_before_volley": count(rows, "bounce_before_volley"),
+        "wrong_side": sum(r[5] for r in rows),
+    }, rows
+
+
+def evaluate_bounces_from_shots(shots_path, pred_path, fps, out_dir):
+    with open(shots_path, newline="") as f:
+        shots = [(r["frame"], r["player_id"], r["label"]) for r in csv.DictReader(f)]
+    with open(pred_path, newline="") as f:
+        bounces = [(float(r["frame"]), r["side"]) for r in csv.DictReader(f)]
+    summary, rows = bounces_between_shots(shots, bounces, fps=fps)
+    print("\n" + "=" * 56)
+    print("  BOUNCES AGAINST THE SHOT LABELS")
+    print("=" * 56)
+    print(f"  exchanges with a bounce : {summary['expected']}")
+    print(f"  one bounce, right side  : {summary['ok']}"
+          f" ({summary['ok'] / max(summary['expected'], 1):.0%})")
+    print(f"  none / two or more      : {summary['missed']} / {summary['extra']}")
+    print(f"  volleys, smashes        : {summary['in_the_air']}"
+          f" ({summary['bounce_before_volley']} with a bounce before)")
+    print(f"  bounces on the wrong side: {summary['wrong_side']}")
+    os.makedirs(out_dir, exist_ok=True)
+    detail = os.path.join(out_dir, "bounce_shots_eval.csv")
+    with open(detail, "w", newline="") as f:
+        wr = csv.writer(f)
+        wr.writerow(["shot_frame", "next_shot_frame", "next_label", "receiver_side",
+                     "bounces_there", "bounces_elsewhere", "outcome"])
+        wr.writerows(rows)
+    print(f"  per-exchange detail     : {detail}")
+    return summary
+
+
 # ── main ───────────────────────────────────────────────────────────────────────
 
 def main():
@@ -467,12 +542,17 @@ def main():
                         help="bounces CSV (analysis/bounce_detection.py)")
     parser.add_argument("--bounce-tol", type=float, default=2.0, dest="bounce_tol",
                         help="max distance (frames) for a bounce to match the GT")
+    parser.add_argument("--bounce-from-shots", dest="bounce_from_shots",
+                        help="GT shots CSV (annotate.py shots): check the bounces against it")
+    parser.add_argument("--fps", type=float, default=30.0)
     parser.add_argument("--output", default=None,
                         help="default: outputs/<video name>/evaluation")
     args = parser.parse_args()
 
-    if not (args.gt or args.court_gt or args.ball_gt or args.bounce_gt):
-        parser.error("nothing to do: pass --gt, --court-gt, --ball-gt and/or --bounce-gt")
+    if not (args.gt or args.court_gt or args.ball_gt or args.bounce_gt
+            or args.bounce_from_shots):
+        parser.error("nothing to do: pass --gt, --court-gt, --ball-gt, --bounce-gt "
+                     "and/or --bounce-from-shots")
 
     paths = clip_paths(args.video)
     args.pred = args.pred or paths["players_csv"]
@@ -491,6 +571,9 @@ def main():
     if args.bounce_gt:
         evaluate_bounces(args.bounce_gt, args.bounce_pred, args.bounce_tol, args.court,
                          args.output)
+    if args.bounce_from_shots:
+        evaluate_bounces_from_shots(args.bounce_from_shots, args.bounce_pred, args.fps,
+                                    args.output)
     print()
 
 

@@ -1,6 +1,6 @@
 import pytest
 
-from evaluation.evaluate_tracking import bounce_metrics, iou
+from evaluation.evaluate_tracking import bounce_metrics, bounces_between_shots, iou
 
 
 def test_iou_identical_boxes():
@@ -30,3 +30,15 @@ def test_bounce_metrics_pairs_closest_first_and_counts_hidden():
     assert summary["recall_visible"] == pytest.approx(2 / 3)
     assert summary["median_err_px"] == pytest.approx(2.5)
     assert [r[-1] for r in rows].count("FP") == 1
+
+
+def test_bounces_between_shots_expect_one_on_the_receivers_side():
+    shots = [(10, 1, "serve"), (50, 2, "flat"), (90, 1, "flat"), (100, 2, "volley"),
+             (130, 1, "lob"), (140, 2, "not_a_shot"), (400, 2, "flat")]
+    bounces = [(30.0, "far"), (70.0, "near"), (75.0, "near"), (110.0, "near")]
+    summary, rows = bounces_between_shots(shots, bounces)
+    # 10->50: far ok; 50->90: two near = extra; 90->100 volley ok;
+    # 100->130: near bounce expected, found one; 130->400 too far apart.
+    assert [r[6] for r in rows] == ["ok", "extra", "ok", "ok"]
+    assert summary == {"expected": 3, "ok": 2, "missed": 0, "extra": 1, "in_the_air": 1,
+                       "bounce_before_volley": 0, "wrong_side": 0}
