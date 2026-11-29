@@ -72,7 +72,7 @@ in real time a small one that reads the motion.
 - **Engineered as a pipeline.** Each pipeline runs with one command, headless,
   and stages pass data through a stable CSV contract. It ships an annotation
   tool, an evaluation against hand labels, Kaggle notebooks for the GPU work,
-  181 unit tests and CI.
+  195 unit tests and CI.
 
 ## Results
 
@@ -93,8 +93,12 @@ The demo clip (`data/input2.mp4`) is 1008 frames at 30 fps, 1080p.
 
 On a second labelled clip (`input3`, 14 bounces) bounces are found with precision
 and recall 1.00 in both pipelines, 0.2 frames and 0.12 m (offline) or 0.21 m (real
-time) off. The synthetic self-tests pass: strokes 4/4, serve and smash 5/5 with no
-false positive.
+time) off. Three 25 fps clips shown at 30 fps (`input15`, `input19`, `input22`)
+have 49 labelled bounces. There bounces are found with precision 0.98 and recall
+0.84 offline, and 0.96 and 0.90 on the real-time tracks, 0.3 frames and 0.27 m
+off. Before the parabolas were fitted on the real frame times, these figures were
+0.81 / 0.53 and 0.76 / 0.59. The synthetic self-tests pass: strokes 4/4, serve
+and smash 5/5 with no false positive.
 
 ### 22 clips, real time
 
@@ -113,7 +117,10 @@ writing the overlay video ([`notebooks/realtime_run_kaggle.ipynb`](notebooks/rea
 
 The ball is found on 88–98 % of the frames of the first nine clips (most of them
 used for training) and on 58–85 % of the thirteen newer ones, on other courts
-(clay, grass, green) and with other cameras.
+(clay, grass, green) and with other cameras. Eleven of those (`input12`–`input22`)
+are 25 fps footage delivered at 30 fps: one frame in six repeats the one before,
+so it carries no motion and the ball is never detected on it. Counting only the
+frames that are not repeats, the ball is found on 68–93 % of them.
 
 ### Shot types against hand labels
 
@@ -229,18 +236,31 @@ the other over the whole clip; the real-time one runs them frame by frame (see
    impossible speeds are forbidden. Knowing the frames after a racket hit, the
    path picks the right candidate where a frame-by-frame filter would not.
    One-frame spikes are removed, and gaps up to 0.33 s are filled with a
-   shape-preserving cubic and flagged. Detection needs a GPU and runs in the
+   shape-preserving cubic and flagged. A repeated frame of 25 fps footage shown at
+   30 fps ([`utils/frame_times.py`](utils/frame_times.py)) gets the box of the
+   frame it repeats, flagged too. Detection needs a GPU and runs in the
    [Kaggle notebook](notebooks/ball_tracking_kaggle.ipynb). Its candidates CSV is
    reused, so tracking runs on any laptop.
 6. **Bounce detection** ([`analysis/bounce_detection.py`](analysis/bounce_detection.py)).
    Between two events the ball flies freely, so in the image it follows almost a
    parabola. The real detections are split into the best sequence of parabolas by
    dynamic programming, and the point where two of them meet gives the time, between
-   frames if needed, and the landing point. Physics then filters the junctions: the
+   frames if needed, and the landing point. The parabolas are fitted against the
+   time each frame was taken. In 25 fps footage shown at 30 fps, one frame in six
+   repeats the one before ([`utils/frame_times.py`](utils/frame_times.py)): there
+   the ball stands still for one frame and catches up on the next, so a fit on the
+   frame index split the track every six frames. Noise can also split one corner
+   into two junctions a few frames apart, each with part of the jump. Unless one
+   of them already reads as a bounce, as with a bounce and a half-volley, they
+   are fitted again as a single corner, continuous in position.
+   Physics then filters the junctions: the
    ground only pushes the ball up the image, and a bounce lies on the court, where
    the homography is exact. The order of a rally (hit, bounce on the other side,
    hit, …) picks the final labels, which is what separates a near bounce from the
-   near hit that follows it.
+   near hit that follows it. Skipping an event in the order costs less than
+   labelling one gains, because a hit often leaves no junction (a gap, a soft
+   contact). Two bounces in a row are never less than 0.4 s apart: the ball has
+   to rise and fall again, or be hit back over the net.
 7. **Shot analysis** ([`analysis/shot_analysis.py`](analysis/shot_analysis.py)).
    - **Contacts.** Persistent reversals of the vertical velocity and acceleration
      peaks of the ball, kept only when the ball is near a player. A contact on a
@@ -318,7 +338,9 @@ untracked. `--court` and `--background` take known ones.
    one per second, refreshed every 5 s in a worker thread, with the players
    masked out so a server standing still does not become background.
 2. **Ball**: a detector reads crops of the frame, and a path search with a fixed
-   lag picks the ball among its candidates (below).
+   lag picks the ball among its candidates (below). A frame that repeats the one
+   before (25 fps footage at 30 fps, found from a cadence of near-zero frame
+   differences) is not read: nothing moved there.
 3. **Bounces and shots**: the offline functions run every second on the last 10 s
    in a worker thread. A bounce is committed once it is 1 s old, a shot once it is
    4 s old.
@@ -469,6 +491,7 @@ python utils/court_overlay.py --video data/input2.mp4
 
 # 2. Analysis
 python analysis/player_analysis.py  --video data/input2.mp4 [--no-animation]
+python utils/frame_times.py         --video data/input15.mp4   # repeated frames (also found on the way)
 python analysis/bounce_detection.py --video data/input2.mp4
 python analysis/shot_analysis.py    --video data/input2.mp4    # hands from ground_truth/hands.csv
 
@@ -486,6 +509,7 @@ python evaluation/evaluate_tracking.py --ball-gt ground_truth/ball_input2_gt.csv
     --ball-pred outputs/input2/ball_coordinates/ball_input2.csv
 python evaluation/evaluate_tracking.py --video data/input2.mp4 --bounce-gt ground_truth/bounce_input2_gt.csv \
     --bounce-pred outputs/input2/shot_analysis/bounces.csv --court outputs/input2/court_coordinates/input2_court.csv
+python evaluation/evaluate_tracking.py --video data/input15.mp4     --bounce-from-shots ground_truth/shots_input15_gt.csv   # one bounce between two labelled shots
 python evaluation/evaluate_shot_types.py                       # real-time shots vs the labels
 python evaluation/evaluate_shot_types.py --results outputs     # offline shots
 ```
@@ -524,7 +548,8 @@ python analysis/shot_analysis.py --type-self-test      # labelled demo rally (ne
 ├── motion_estimation/       # Farnebäck / Lucas–Kanade, block matching from scratch
 ├── evaluation/              # annotation tool, tracking metrics, shot types vs labels, ball benchmark
 ├── ground_truth/            # hand labels: ball, bounces, shots; hands.csv (left-handed players)
-├── utils/                   # court geometry (ITF), homography, online background, paths, video
+├── utils/                   # court geometry (ITF), homography, online background, paths, video,
+│                            # repeated frames of 25 fps footage
 ├── tests/                   # pytest suite (run in CI)
 ├── notebooks/               # Kaggle GPU notebooks: ball detection, offline and real-time runs, training
 ├── data/                    # demo clip
@@ -559,7 +584,9 @@ ruff check .    # lint
 - **The ball is harder to see on some courts.** It is found on 88–98 % of the
   frames of the first nine clips, mostly used for training, and on 58–85 % of the
   newer ones (clay, grass, green courts, other cameras): there fewer flights and
-  bounces are measured, and more shots rely on the trajectory shape alone.
+  bounces are measured, and more shots rely on the trajectory shape alone. On the
+  25 fps clips one frame in six is a repeat and holds no new position, so even a
+  perfect detector reaches 83 % of their frames.
 - **Shots need the ball.** When the ball is lost around a contact, the shot is placed
   where it comes back, sometimes 20 frames late, and its type suffers. A shot with no
   trace of the ball is missed, and a reversal near a player can pass for a shot.
@@ -577,16 +604,27 @@ ruff check .    # lint
 
 ## Future work
 
-- **Better bounce detection: the weakest part today.** A bounce is the corner
-  between two parabolas of the ball's path in the image, so it is missed when the
-  ball passes behind a player or the track has a gap around the landing, a bounce
-  and a hit near a player are confused, and the end of a point (ball into the net, picked
-  up, bounced before the next serve) produces bounces that never happened. Since
-  the shot types read the flight up to the bounce, every missed or wrong bounce
-  also costs a shot type. Next steps: more bounce labels (only `input2` and
-  `input3` have them), a learned classifier on a short window of the ball's
-  positions and speeds instead of the hand-set corner rules, and a check against
-  the order of the rally (one bounce on the receiver's side between two shots).
+- **Better bounce detection: still the weakest part.** Fitting on the real
+  frame times of the 25 fps clips, refitting split corners and a milder rally
+  order raised the recall on their 49 labelled bounces from 0.53 to 0.84
+  offline and from 0.59 to 0.90 on the real-time tracks, with precision
+  0.96–0.98 (see [Results](#results)). A bounce is still missed when the ball
+  passes behind a player or the track has a gap around the landing. A bounce and
+  a hit near a player are still sometimes confused, and the end of a point (ball
+  into the net, picked up, bounced before the next serve) can produce bounces
+  that never happened. Since the shot types read the flight up to the bounce,
+  every missed or wrong bounce also costs a shot type. The shot-type thresholds
+  were fitted with the earlier bounces and may need fitting again. The ball's
+  motion blur tells a corner from free flight. Its streak, the blob of the
+  difference from the background at the detection, turns at the corner: by a
+  median 55° at the labelled bounces, against 9° in free flight (more than 20°
+  at 79 % of the bounces and 15 % of the flight frames, where the ball is
+  blurred on both sides). A hit turns it as well (41°), so it could only confirm
+  a corner where no player is within reach. Among the bounces still missed,
+  though, almost all have a player within reach or no detection around the
+  landing, so it is not used yet. Next step: a learned classifier on a short
+  window of the ball's positions, speeds and blur, instead of the hand-set
+  corner rules, now that 88 bounces are labelled.
 - **Better ball tracking.** The ball is found on 88–98 % of the frames of the first
   clips but only on 58–85 % of the newer ones (clay, grass, green courts, other
   cameras), and every gap weakens bounces and shots. The motion detector's labels
