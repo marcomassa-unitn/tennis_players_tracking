@@ -277,8 +277,10 @@ the other over the whole clip; the real-time one runs them frame by frame (see
      bounce of the striker's own side moves to the hit after it, and a contact must
      send the ball towards the opponent. No shot lies within 2 frames of a bounce:
      the bounce was checked against what the ball did next, so such a contact moves
-     to the striker's next contact or hit within a second, and without one it goes
-     (a bounce nobody hit, as at the end of a point).
+     to the striker's next contact or hit within a second, or else to where the
+     ball turns back towards the opponent in that second (a hit seen neither as a
+     contact nor as a corner). Without any it goes: a bounce nobody hit, as at the
+     end of a point.
    - **The players alternate.** Two shots of one player less than 0.6 s apart are
      one contact counted twice. Further apart, the opponent's shot in between was
      missed and is added, from the events or from where the ball turned back,
@@ -309,7 +311,8 @@ the other over the whole clip; the real-time one runs them frame by frame (see
    - **Taken in the air** (no bounce before the reply): a lob if the flight lasts
      over 1.05 s, rises by 1 m and goes above 3 m. A **volley** is a shot played
      from inside the court with no bounce since the opponent's shot, the ball
-     coming and going back.
+     coming and going back. It wins over the type from the flight: a drop volley
+     or a lob volley is a volley.
    - **A lob out of sight.** A lob often leaves the picture or flies against the
      crowd. Around the contact the ball goes up the picture, already above the
      far striker's head (or above the far baseline for the near striker), then

@@ -501,3 +501,19 @@ def test_no_shot_on_a_bounce():
     # A serve stays, and a contact 3 frames from the bounce is a shot.
     assert no_shot_on_a_bounce([(100, 1, 1.0)], own, 30.0, keep={100})[0] == [(100, 1, 1.0)]
     assert no_shot_on_a_bounce([(104, 1, 1.0)], own, 30.0)[0] == [(104, 1, 1.0)]
+
+
+def test_a_shot_on_a_bounce_moves_to_where_the_ball_turns_back():
+    from analysis.shot_analysis import no_shot_on_a_bounce
+    events = pd.DataFrame([(331.4, BOUNCE_FAR, 900.0, 300.0)],
+                          columns=["frame", "event", "cx", "cy"])
+    # After the far bounce the ball goes on up the picture to the far player, who
+    # sends it back down at frame 344: no contact, no hit event, only the turn.
+    frames = list(range(330, 360))
+    cy = [300.0 - 4.0 * (f - 330) if f <= 344 else 244.0 + 9.0 * (f - 344) for f in frames]
+    ball = pd.DataFrame({"frame": frames, "cx": 900.0, "cy": cy})
+    hits, ball_at = no_shot_on_a_bounce([(331, 2, 1.0)], events, 30.0, real_ball=ball)
+    assert hits == [(344, 2, 1.0)] and ball_at[344] == (900.0, 244.0)
+    # The ball going on the same way (nobody hits it): the shot goes.
+    still = ball.assign(cy=[300.0 - 4.0 * (f - 330) for f in frames])
+    assert no_shot_on_a_bounce([(331, 2, 1.0)], events, 30.0, real_ball=still)[0] == []

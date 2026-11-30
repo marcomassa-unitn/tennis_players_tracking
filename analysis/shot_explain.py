@@ -194,7 +194,7 @@ def _volley_lines(row, rule):
     why = _val(row, "volley_why")
     decides = rule == "volley"
     if why is None:
-        return [f"{STEP}Volley: not tested (serve, smash, dropshot, lob, or no bounces)"]
+        return [f"{STEP}Volley: not tested (serve, smash, or no bounces)"]
     detail = {
         "far_from_net": f"{_test(_val(row, 'volley_net_m'), '<=', p['volley_net_m'], 1, ' m')}",
         "no_reversal": f"speed to the opponent before {_f(_val(row, 'volley_in_ms'), 1, ' m/s')}"
@@ -270,8 +270,13 @@ def explain_shot(row, fps=30.0):
     lines += _recheck_lines(row)
     lines.append("")
     if rule == "inferred":
-        lines.append(f"{DECIDES}The contact was inferred: stroke and type are unknown")
-        return lines
+        guess, guess_rule = _val(row, "guess_type"), _val(row, "guess_rule")
+        lines += [f"{DECIDES}The contact was inferred: no contact of this player was seen",
+                  f"{STEP}  between two shots of the opponent, so one was added halfway;",
+                  f"{STEP}  stroke and type are left unknown. Measured from that guessed frame,",
+                  f"{STEP}  the rules would give: {(guess or 'n/a').upper()}"
+                  + (f" ({guess_rule})" if guess_rule else ""), ""]
+        rule = guess_rule or ""
     lines += _overhead_lines(row)
     if not legacy:
         lines += _shape_lines(row, side, rule)
@@ -311,7 +316,8 @@ def _recheck_lines(row):
 RECHECK_TOLERANCE = 6      # frames between a run's shot and the same shot done again
 # The columns analyze_shots writes to say why (see its rows), and those --enrich adds.
 EXPLAIN_COLUMNS = [
-    "type_rule", "flight_rule", "contact_source", "stroke_source", "next_contact",
+    "type_rule", "flight_rule", "guess_type", "guess_rule", "contact_source",
+    "stroke_source", "next_contact",
     "shape_type", "shape_diefrac", "shape_pace", "shape_reach", "shape_bb", "shape_peak_m",
     "shape_tail_m", "shape_rise", "shape_apex_px", "in_vy_px",
     "flight_kind", "bounce_frame", "bounce_x_m", "bounce_y_m", "air_rise_m",

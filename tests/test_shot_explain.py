@@ -36,9 +36,11 @@ def test_an_old_row_is_explained_from_its_flight():
     assert "flight:slow_slice" in text and "run the analysis again" in text
 
 
-def test_an_inferred_shot_says_so():
-    text = "\n".join(explain_shot({**FULL, "type_rule": "inferred", "shot_type": "unknown"}))
-    assert "inferred" in text
+def test_an_inferred_shot_says_so_and_still_shows_its_values():
+    text = "\n".join(explain_shot({**FULL, "type_rule": "inferred", "shot_type": "unknown",
+                                   "guess_type": "slice", "guess_rule": "flight:slow_slice"}))
+    assert "inferred" in text and "would give: SLICE (flight:slow_slice)" in text
+    assert "Flight to the bounce at frame 1083.4" in text and "Volley:" in text
 
 
 def test_a_bounce_is_explained_against_the_thresholds():

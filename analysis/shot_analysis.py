@@ -885,7 +885,9 @@ CONTACT_PARAMS = {
                              # the corner was read as the bounce, after checking what
                              # the ball did next (bounce_detection.label_events)
     "reply_s": 1.0,          # ...the shot is the player's next contact up to this long
-                             # after the bounce, if there is one
+                             # after the bounce, if there is one, else where the ball
+                             # turns back towards the opponent in that time...
+    "turn_back_px": 5.0,     # ...going back by this much (px, 1080p) after the turn
 }
 
 
@@ -919,15 +921,40 @@ def move_contacts_off_bounces(hits, events, fps, min_gap_s=0.5, params=None):
     return kept, ball_at
 
 
-def no_shot_on_a_bounce(hits, events, fps, keep=(), params=None):
+def _turn_back(real_ball, pid, lo, hi, params=None):
+    """Where the ball turns back towards the opponent between frames lo and hi: the
+    striker's hit after a bounce on their side. None if it does not.
+
+    The far player sends it down the picture, the near one up: the turn is the
+    ball's highest point (far) or lowest (near) in that time, with positions seen
+    before it and the ball going back by turn_back_px after it.
+    """
+    p = params or CONTACT_PARAMS
+    if real_ball is None:
+        return None
+    seen = real_ball[(real_ball["frame"] > lo) & (real_ball["frame"] <= hi)]
+    if len(seen) < 3:
+        return None
+    turn = seen.loc[seen["cy"].idxmin() if pid == 2 else seen["cy"].idxmax()]
+    before = seen[seen["frame"] < turn["frame"]]
+    after = seen[seen["frame"] > turn["frame"]]
+    if before.empty or len(after) < 2:
+        return None                                   # the edge of the time: no turn
+    back = (after["cy"].max() - turn["cy"]) if pid == 2 else (turn["cy"] - after["cy"].min())
+    return turn if back >= p["turn_back_px"] else None
+
+
+def no_shot_on_a_bounce(hits, events, fps, keep=(), params=None, real_ball=None):
     """No shot within on_bounce_s of a bounce: (hits, {moved frame: (cx, cy)}).
 
     The events already decided that corner was a bounce, from what the ball did next
     (a bounce must be answered by the player on its side before the ball crosses
     over). A contact there is the bounce read again: on the striker's own side it
-    moves to the striker's hit event after the bounce, within reply_s, unless the
-    striker has another contact by then; otherwise it goes. On the other side it
-    goes. A serve or smash (`keep`) stays.
+    moves to the striker's hit after the bounce, within reply_s: their next contact
+    if they have one (it is the shot, this one goes), else their hit event, else
+    where the ball turns back towards the opponent (_turn_back, from `real_ball`:
+    a hit seen neither as a contact nor as a corner). Without any, it goes: a bounce
+    nobody hit. On the other side it goes. A serve or smash (`keep`) stays.
     """
     p = params or CONTACT_PARAMS
     tol, reply = p["on_bounce_s"] * fps, p["reply_s"] * fps
@@ -947,9 +974,10 @@ def no_shot_on_a_bounce(hits, events, fps, keep=(), params=None):
             continue                                   # that contact is the shot
         after = events[(events["event"] == HIT_OF_PLAYER[pid])
                        & (events["frame"] > t + tol) & (events["frame"] <= t + reply)]
-        if after.empty:
+        hit = after.iloc[0] if not after.empty else _turn_back(real_ball, pid, t + tol,
+                                                              t + reply, p)
+        if hit is None:
             continue                                   # a bounce nobody hit
-        hit = after.iloc[0]
         g = int(round(hit["frame"]))
         out.append((g, pid, strength))
         ball_at[g] = (float(hit["cx"]), float(hit["cy"]))
@@ -1519,7 +1547,8 @@ def analyze_shots(track, boxes, conv, fps, hands, min_gap_s=0.5,
         hits, added_hits = fill_missing_hits(hits, events, real_ball, fps)
         ball_at.update(added_hits)
         hits, off_bounce = no_shot_on_a_bounce(hits, events, fps,
-                                               {*serve_starts, *smash_frames})
+                                               {*serve_starts, *smash_frames},
+                                               real_ball=real_ball)
         ball_at.update(off_bounce)
         moved |= set(off_bounce)
     else:
@@ -1615,7 +1644,9 @@ def analyze_shots(track, boxes, conv, fps, hands, min_gap_s=0.5,
             lost = lost_going_up_values(f, side, box, next_contact, real_ball, conv, fps)
             if lost["lob"]:
                 shot_type, type_rule = "lob", "lost_going_up"
-        if flight_known and not (is_serve or is_smash) and shot_type not in ("dropshot", "lob"):
+        # Taken in the air wins over where the ball went: a drop volley or a lob
+        # volley is a volley (as the shots are labelled).
+        if flight_known and not (is_serve or is_smash):
             volley = is_volley_values(f, pid, player_y_m, hits[k - 1] if k else None,
                                       events, real_ball, conv, fps)
             if volley["volley"]:
@@ -1634,7 +1665,9 @@ def analyze_shots(track, boxes, conv, fps, hands, min_gap_s=0.5,
             except Exception:
                 overhead = ""
 
+        guess_type = guess_rule = None
         if is_inferred:          # the contact frame is a guess: so would be the rest
+            guess_type, guess_rule = shot_type, type_rule     # kept to be explained
             stroke, shot_type, overhead = "unknown", "unknown", ""
             type_rule, stroke_source = "inferred", ""
         contact_source = ("serve" if is_serve else "smash" if is_smash
@@ -1669,6 +1702,7 @@ def analyze_shots(track, boxes, conv, fps, hands, min_gap_s=0.5,
             # Why: the rule that decided the type, where the contact and the stroke
             # side come from, and every value the rules read (shot_explain.py).
             "type_rule": type_rule, "flight_rule": flight_rule,
+            "guess_type": guess_type, "guess_rule": guess_rule,
             "contact_source": contact_source, "stroke_source": stroke_source,
             "next_contact": _num(next_contact, 0),
             **_shape_columns(shape_type, feats, in_feats),
