@@ -6,7 +6,9 @@ import cv2
 import numpy as np
 
 from training.build_external_ball_dataset import (
+    ExtClip,
     _scale_for,
+    limit_clips,
     prev_step,
     racketvision_clips,
     read_racketvision_labels,
@@ -65,6 +67,15 @@ def test_tracknet_games_9_and_10_are_validation(tmp_path):
     assert clips["tn_game1_Clip1"].split == "train"
     assert clips["tn_game9_Clip1"].split == "val"
     assert clips["tn_game1_Clip1"].scale == 1.5
+
+
+def test_a_limit_on_the_clips_keeps_some_validation():
+    clips = ([ExtClip(f"t{i}", "train", 25.0, 10) for i in range(90)]
+             + [ExtClip(f"v{i}", "val", 25.0, 10) for i in range(10)])
+    few = limit_clips(clips, 40)
+    assert len(few) == 40 and sum(c.split == "val" for c in few) == 4
+    assert sum(c.split == "val" for c in limit_clips(clips, 5)) == 1
+    assert limit_clips(clips, None) == clips
 
 
 def test_the_previous_frame_is_about_a_thirtieth_of_a_second_back():

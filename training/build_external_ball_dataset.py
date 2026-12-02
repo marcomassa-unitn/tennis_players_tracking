@@ -288,6 +288,19 @@ def _work(job):
         return k, None
 
 
+def limit_clips(clips, n):
+    """At most `n` clips, with train and val in their proportion (at least one of each)."""
+    if not n or n >= len(clips):
+        return clips
+    by_split = {}
+    for c in clips:
+        by_split.setdefault(c.split, []).append(c)
+    val = by_split.get("val", [])
+    n_val = min(len(val), max(1, round(n * len(val) / len(clips)))) if val else 0
+    rest = [c for c in clips if c.split != "val"][:n - n_val]
+    return rest + val[:n_val]
+
+
 def build_all(clips, out_dir, seed=0, persons="yolo11s.pt", copies=COPIES,
               near_copies=NEAR_COPIES, preview=False, workers=1):
     """Build every clip, in `workers` processes; returns (totals, skipped)."""
@@ -375,9 +388,9 @@ def main():
 
     clips = []
     if args.racketvision:
-        clips += racketvision_clips(args.racketvision)[:args.max_clips]
+        clips += limit_clips(racketvision_clips(args.racketvision), args.max_clips)
     if args.tracknet:
-        clips += tracknet_clips(args.tracknet)[:args.max_clips]
+        clips += limit_clips(tracknet_clips(args.tracknet), args.max_clips)
     if not clips:
         raise SystemExit("No clips: give --racketvision and/or --tracknet")
     print(f"{len(clips)} clips")
