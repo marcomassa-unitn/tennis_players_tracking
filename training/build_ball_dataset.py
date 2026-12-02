@@ -281,11 +281,13 @@ def build_clip(clip, video, outputs, gt_dir, out_dir, rng, stride=STRIDE, previe
 
 
 def _write_frame(writer, crops, snap, frame, prev, shift, prev_shift, f, split, kind, value,
-                 players, rng, s):
+                 players, rng, s, n_pos=None):
+    """Cut the crops of one labelled frame. n_pos: positives to cut (None: by `kind`)."""
     rx0, ry0, rx1, ry1 = snap.roi
     dx, dy = shift[0] / crops.scale, shift[1] / crops.scale
     if value is None:                         # manual "no ball": negatives anywhere
         ball = None
+        n_neg_base = 1 if n_pos is None else max(n_pos, 1)
         n_pos = 0
     else:
         cx, cy = value[0], value[1]
@@ -300,7 +302,9 @@ def _write_frame(writer, crops, snap, frame, prev, shift, prev_shift, f, split, 
         ball = (cx - bw / 2, cy - bh / 2, cx + bw / 2, cy + bh / 2)     # frame px
         if not (rx0 <= cx - dx < rx1 and ry0 <= cy - dy < ry1):
             return
-        if kind == "manual":
+        if n_pos is not None:
+            pass
+        elif kind == "manual":
             n_pos = MANUAL_COPIES
         else:
             n_pos = NEAR_PLAYER_COPIES if within_reach(cx, cy, players) else 1
@@ -329,7 +333,8 @@ def _write_frame(writer, crops, snap, frame, prev, shift, prev_shift, f, split, 
         writer.write(split, f, k, cut(o), ((cx0 + cx1) / 2, (cy0 + cy1) / 2, cx1 - cx0, cy1 - cy0))
         k += 1
 
-    n_neg = int(NEG_PER_POS * max(n_pos, 1) + rng.random())
+    n_neg = int(NEG_PER_POS * (max(n_pos, 1) if ball is not None else n_neg_base)
+                + rng.random())
     blobs = None
     for _ in range(n_neg):
         for _attempt in range(6):

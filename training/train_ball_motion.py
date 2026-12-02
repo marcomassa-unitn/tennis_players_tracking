@@ -67,14 +67,20 @@ def main():
     parser.add_argument("--epochs", type=int, default=TRAIN_ARGS["epochs"])
     parser.add_argument("--batch", type=int, default=TRAIN_ARGS["batch"])
     parser.add_argument("--device", default=None, help="e.g. 0, or 0,1 for two GPUs")
+    parser.add_argument("--cache", default=None, choices=["ram", "disk", "none"],
+                        help="image cache (default: RAM, off on Windows); 'none' for a "
+                             "dataset larger than the memory")
+    parser.add_argument("--patience", type=int, default=TRAIN_ARGS["patience"])
     parser.add_argument("--project", default="runs/ball_motion")
     parser.add_argument("--name", default="train")
     args = parser.parse_args()
     if not check_albumentations():
         raise SystemExit(1)
     extra = {"device": args.device} if args.device is not None else {}
+    if args.cache is not None:
+        extra["cache"] = False if args.cache == "none" else args.cache
     train(args.data, args.model, args.project, args.name, epochs=args.epochs,
-          batch=args.batch, **extra)
+          batch=args.batch, patience=args.patience, **extra)
 
 
 if __name__ == "__main__":

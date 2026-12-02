@@ -486,6 +486,24 @@ exports the weights to ONNX (and TensorRT on the GPU).
 [`evaluation/benchmark_ball.py`](evaluation/benchmark_ball.py) scores every track
 against the hand labels, and the detector alone on crops around the true ball.
 
+**Training on public footage only** ([`notebooks/ball_external_training_kaggle.ipynb`](notebooks/ball_external_training_kaggle.ipynb)).
+The detector above learnt from the first clips (hard courts, a few cameras) and finds
+the ball on 91 % of their play frames but on 67 % of the newer ones (clay, grass,
+other cameras), away from the players too. The same detector can be trained on public
+labelled tennis footage instead, leaving every clip of the project for the evaluation:
+[`training/build_external_ball_dataset.py`](training/build_external_ball_dataset.py)
+cuts the crops in the same way from
+[RacketVision](https://huggingface.co/datasets/linfeng302/RacketVision) (AAAI 2026,
+MIT licence: 431 TennisTV rallies at 1920 × 1080, a ball label every ~0.17 s) and,
+if given, the TrackNet tennis set (1280 × 720, scaled to 1080 lines). The background
+of each clip starts from its median and then runs as in the live pipeline; above 40
+fps the *t − 1* channel takes the frame ~1/30 s back; clips with a camera cut are
+skipped. The notebook downloads the data, trains, and runs the real-time pipeline on
+the `input*` clips with the current detector and the new one;
+[`evaluation/compare_ball_models.py`](evaluation/compare_ball_models.py) compares the
+runs: the ball seen during play, by a player and away from them, the hand-labelled
+positions, the marked contacts and bounces.
+
 **Speed.**
 
 | | input2 (34 s) | input1 (7 s) |
