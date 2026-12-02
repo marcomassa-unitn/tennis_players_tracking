@@ -54,3 +54,31 @@ def test_no_folder_is_created_for_a_video_that_cannot_be_opened(tmp_path):
     with pytest.raises(RuntimeError, match="Cannot open video"):
         CourtTracker("data/nope.mp4", no_display=True, output_dir=str(tmp_path)).run()
     assert list(tmp_path.iterdir()) == []
+
+
+def test_a_court_squeezed_onto_the_net_is_not_plausible():
+    import cv2
+    import numpy as np
+
+    from tracking.court_tracking import _plausible
+    model = np.array([[0, 0], [8.23, 0], [0, 23.77], [8.23, 23.77]], np.float32)
+
+    def h(far_l, far_r, near_l, near_r):
+        return cv2.getPerspectiveTransform(model, np.array([far_l, far_r, near_l, near_r],
+                                                           np.float32))[None]
+
+    assert _plausible(h((640, 200), (1260, 200), (310, 750), (1600, 750)))[0]
+    # The far half collapsed onto the net post, as on a shadowed clay court.
+    assert not _plausible(h((1190, 300), (1220, 300), (310, 750), (1450, 750)))[0]
+
+
+def test_a_white_line_in_a_shadow_is_still_a_line():
+    import numpy as np
+
+    from tracking.court_tracking import line_pixel_mask
+    frame = np.full((540, 960, 3), 30, np.uint8)                   # a court in shadow
+    frame[:, 400:404] = 95                                         # a dim white line
+    assert line_pixel_mask(frame)[270, 401] == 255
+    frame[:, :] = 130                                              # the same line in sun:
+    frame[:, 400:404] = 95                                         # darker than the court
+    assert line_pixel_mask(frame)[270, 401] == 0

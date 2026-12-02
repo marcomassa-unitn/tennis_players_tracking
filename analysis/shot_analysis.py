@@ -319,6 +319,192 @@ def detect_hits(track: pd.DataFrame, boxes: dict, fps: float,
     return hits
 
 
+# ── contacts from the ball's turn (the real-time detector) ─────────────────────
+#
+# A hit turns the ball and changes its speed, near the striker. None of the signs
+# is needed: a vertical reversal in the picture is common (94 % of 33 labelled
+# shots) but bounces show it too (90 % by the far player), and a lob by the far
+# player may keep going up the picture; a horizontal reversal is a strong sign
+# (53-75 % of shots, 12-30 % of bounces, never in free flight) but often absent. So
+# the evidence adds up, on the ball as detected (no filled gaps, no smoothing:
+# they round off the very corner to measure). Velocities are fitted on the
+# detections before and after each one; the jump between them is in box heights
+# per frame, so it means the same near and far. Shots turn 134-152 degrees in the
+# median with a jump of 0.22-0.27, free flight 19 degrees and 0.06; bounces lie
+# between and are told apart later (the rally order, what the ball does next).
+
+CONTACT_EVIDENCE = {
+    "window_frames": 6,      # velocities fitted on the detections this many frames
+    "min_points": 3,         # ...before and after, at least this many each side
+    "min_turn_deg": 60.0,    # a contact turns the ball this much...
+    "min_jump_h": 0.06,      # ...with a velocity jump of this many box heights/frame,
+    "flip_min_h": 0.01,      # ...or reverses it sideways (each side moving this much)
+    "cluster_s": 0.3,        # consecutive candidates of one player this close: one contact
+    "max_ball_ms": 50.0,     # the ball crosses from one player to the other at most this
+    "min_reply_s": 0.2,      # ...fast, and in this long at least
+    "leave_s": 0.4,          # of two such contacts, the striker is the player the ball
+                             # came to and then went away from, seen this long before
+                             # and after both...
+    "leave_min_ms": 2.0,     # ...at this speed at least (m/s, along the court)
+}
+
+
+def _fit_velocity(frames, xy):
+    """Least-squares (vx, vy) in px/frame of positions over frames."""
+    f = frames - frames.mean()
+    den = float((f * f).sum())
+    if den <= 0:
+        return None
+    return (float((f * (xy[:, 0] - xy[:, 0].mean())).sum() / den),
+            float((f * (xy[:, 1] - xy[:, 1].mean())).sum() / den))
+
+
+def contact_evidence(frames, xy, i, h, params=None):
+    """The turn of the ball at detection i: {"turn", "jump", "hflip", "vflip",
+    "score"} (jump in box heights `h` per frame), or None without enough detections
+    on either side."""
+    p = params or CONTACT_EVIDENCE
+    f = frames[i]
+    w = p["window_frames"]
+    before = (frames >= f - w) & (frames < f)
+    after = (frames > f) & (frames <= f + w)
+    if before.sum() < p["min_points"] or after.sum() < p["min_points"]:
+        return None
+    vb, va = _fit_velocity(frames[before], xy[before]), _fit_velocity(frames[after], xy[after])
+    if vb is None or va is None:
+        return None
+    nb, na = np.hypot(*vb), np.hypot(*va)
+    cos = (vb[0] * va[0] + vb[1] * va[1]) / max(nb * na, 1e-9)
+    turn = float(np.degrees(np.arccos(np.clip(cos, -1.0, 1.0))))
+    jump = float(np.hypot(va[0] - vb[0], va[1] - vb[1]) / h)
+    side = p["flip_min_h"] * h
+    hflip = bool(vb[0] * va[0] < 0 and min(abs(vb[0]), abs(va[0])) >= side)
+    vflip = bool(vb[1] * va[1] < 0 and min(abs(vb[1]), abs(va[1])) >= side)
+    score = jump * (1.0 + turn / 180.0) + (0.1 if hflip else 0.0)
+    return {"turn": turn, "jump": jump, "hflip": hflip, "vflip": vflip, "score": score}
+
+
+def is_contact(ev, params=None):
+    """The evidence of contact_evidence is enough for a contact."""
+    p = params or CONTACT_EVIDENCE
+    return ev is not None and ev["jump"] >= p["min_jump_h"] and (
+        ev["turn"] >= p["min_turn_deg"] or ev["hflip"])
+
+
+def detect_contacts(real_ball, boxes, fps, params=None):
+    """Contacts as [(frame, player_id, score), ...] from the ball's turns.
+
+    Every detection within reach of a player (_ball_near_player) is weighed with
+    contact_evidence; those is_contact accepts are candidates. A chain of candidates
+    of one player, each within cluster_s of the one before, is one contact, at its
+    highest score.
+    """
+    p = params or CONTACT_EVIDENCE
+    if real_ball is None or len(real_ball) < 2 * p["min_points"] + 1:
+        return []
+    rb = real_ball.sort_values("frame")
+    frames = rb["frame"].to_numpy(float)
+    xy = rb[["cx", "cy"]].to_numpy(float)
+    candidates = []
+    for i, f in enumerate(frames):
+        best = None
+        for pid in (1, 2):
+            box = _nearest_box(boxes, int(f), pid)
+            if box is None or not _ball_near_player(xy[i], box):
+                continue
+            d = np.hypot(xy[i][0] - _box_cx(box), xy[i][1] - (box[1] + box[3] / 2.0))
+            if best is None or d < best[1]:
+                best = (pid, d, box)
+        if best is None:
+            continue
+        ev = contact_evidence(frames, xy, i, best[2][3], p)
+        if is_contact(ev, p):
+            candidates.append((int(f), best[0], ev["score"]))
+    gap = p["cluster_s"] * fps
+    chains = []
+    for c in candidates:
+        if chains and chains[-1][-1][1] == c[1] and c[0] - chains[-1][-1][0] <= gap:
+            chains[-1].append(c)
+        else:
+            chains.append([c])
+    return [max(chain, key=lambda c: c[2]) for chain in chains]
+
+
+def _travel_frames(f0, pid0, f1, pid1, boxes, conv, fps, params=None):
+    """Frames the ball needs from player pid0 at f0 to player pid1 at f1: their
+    distance at max_ball_ms, min_reply_s at least."""
+    p = params or CONTACT_EVIDENCE
+    b0 = _nearest_box(boxes, f0, pid0, radius=15)
+    b1 = _nearest_box(boxes, f1, pid1, radius=15)
+    dist = 0.0
+    if b0 is not None and b1 is not None:
+        m0, m1 = conv.to_meters(*_box_feet(b0)), conv.to_meters(*_box_feet(b1))
+        dist = float(np.hypot(m1[0] - m0[0], m1[1] - m0[1]))
+    return max(p["min_reply_s"], dist / p["max_ball_ms"]) * fps
+
+
+def _striker_from_the_ball(real_ball, conv, fps, before, first, last, until, params=None):
+    """The player (1 or 2) the ball came to before frame `first` and went away from
+    after frame `last`: seen from `before` to `first` and from `last` to `until`, at
+    leave_min_ms along the court at least. None when it does not turn so."""
+    p = params or CONTACT_EVIDENCE
+    if real_ball is None or conv is None:
+        return None
+    v0 = _speed_to_opponent(real_ball, before, first, 1, conv, fps)   # towards the far side
+    v1 = _speed_to_opponent(real_ball, last, until, 1, conv, fps)
+    if not (np.isfinite(v0) and np.isfinite(v1)):
+        return None
+    if v0 <= -p["leave_min_ms"] and v1 >= p["leave_min_ms"]:
+        return 1
+    if v0 >= p["leave_min_ms"] and v1 <= -p["leave_min_ms"]:
+        return 2
+    return None
+
+
+def ball_cannot_get_there(hits, boxes, conv, fps, keep=(), params=None, real_ball=None):
+    """Of two contacts of the two players too close in time for the ball to cross
+    between them (their distance at max_ball_ms, min_reply_s at least), keep one:
+    a serve or smash in `keep`; else, with `real_ball`, the player the ball goes
+    away from after both (at the net the ball is within reach of both, and the
+    stronger turn may be the other's); else the one with the stronger evidence."""
+    p = params or CONTACT_EVIDENCE
+    hits = sorted(hits)
+    out = []
+    for k, hit in enumerate(hits):
+        if out and out[-1][1] != hit[1]:
+            prev = out[-1]
+            if hit[0] - prev[0] < _travel_frames(prev[0], prev[1], hit[0], hit[1],
+                                                 boxes, conv, fps, p):
+                striker = None
+                if real_ball is not None:
+                    before = prev[0] - p["leave_s"] * fps
+                    if len(out) > 1:
+                        before = max(before, out[-2][0] + 1)
+                    nxt = hits[k + 1][0] if k + 1 < len(hits) else np.inf
+                    until = min(hit[0] + p["leave_s"] * fps, nxt - 1)
+                    striker = _striker_from_the_ball(real_ball, conv, fps, before, prev[0] - 2,
+                                                     hit[0] + 2, until, p)
+                if hit[0] in keep or prev[0] in keep:
+                    take = hit[0] in keep
+                elif striker is not None:
+                    take = striker == hit[1]
+                else:
+                    take = hit[2] > prev[2]
+                if take:
+                    out[-1] = hit
+                continue
+        out.append(hit)
+    return out
+
+
+def find_contacts(track, boxes, fps, real_ball=None):
+    """The contacts of a clip: from the ball's turns (detect_contacts) when its
+    detections are given, else the older reversal detector on the smoothed track."""
+    if real_ball is not None and len(real_ball):
+        return detect_contacts(real_ball, boxes, fps)
+    return detect_hits(track, boxes, fps)
+
+
 # ── forehand / backhand classification ─────────────────────────────────────────
 
 def classify_stroke(ball_cx, player_box, player_side, hand,
@@ -386,8 +572,8 @@ def _bowback(cy: np.ndarray) -> float:
     a lofted/floated arc (rises to an apex then returns, or vice-versa).
     """
     n = len(cy)
-    if n < 6:
-        return 0.0
+    if n < 6 or np.count_nonzero(np.isfinite(cy)) < 2:
+        return 0.0        # too short, or the ball unseen after the contact
     rng = float(np.nanmax(cy) - np.nanmin(cy))
     if rng < 20:          # essentially flat in y
         return 0.0
@@ -647,6 +833,18 @@ SERVE_PARAMS = {
     "after_hit_s": 1.5,      # ...to this long after it, which may be the toss
     "toss_s": 1.2,           # the server's "hits" this long before the contact are the toss
     "min_tail_s": 0.3,       # the clip must go on this long after the contact
+    # A serve and what it is not.
+    "same_serve_s": 0.3,     # two serves this close are one: the one the ball confirms
+                             # (a hit of that player this close to it), else the first;
+                             # further apart (within quiet_s) the later one is the return
+    "ball_contact_s": 1.0,   # the server's own hit this long after an arm-up contact is
+                             # the serve (the arm went up for the toss)
+    "in_play_s": 2.5,        # no serve with the ball in play: seen in this time before
+                             # (the quiet spell before a serve; a lob comes down near
+                             # the player at the end of it, but flew away before)
+    "in_play_until_s": 0.2,  # ...the contact (up to this long before it)...
+    "in_play_far_h": 1.5,    # ...this many box heights away from the server...
+    "in_play_min": 3,        # ...this many times at least
 }
 
 
@@ -714,13 +912,39 @@ def _raised_phases(frames, rel, fps, peak, min_raised_s, params=None):
     return found
 
 
-def detect_serves(boxes, conv, fps, hits, params=None):
+def _ball_in_play(real_ball, boxes, contact, pid, fps, params):
+    """True if the ball was seen away from the server just before the contact.
+
+    Before a serve the ball is in the server's hand or tossed above them; seen
+    in_play_min times in_play_far_h box heights away from them in the in_play_s
+    before, it is a rally ball (a hit missed for quiet_s, as on a lob lost from
+    sight, looks like the start of a point).
+    """
+    p = params
+    if real_ball is None or real_ball.empty:
+        return False
+    seen = real_ball[real_ball["frame"].between(contact - p["in_play_s"] * fps,
+                                                contact - p["in_play_until_s"] * fps)]
+    far = 0
+    for r in seen.itertuples():
+        box = _nearest_box(boxes, int(r.frame), pid)
+        if box is not None and _box_distance((r.cx, r.cy), box) > p["in_play_far_h"] * box[3]:
+            far += 1
+    return far >= p["in_play_min"]
+
+
+def detect_serves(boxes, conv, fps, hits, params=None, real_ball=None):
     """Serves as [(contact_frame, pid, stance_frame), ...].
 
     A serve opens a point: a shot after a quiet spell, by a player standing still on
     their baseline. Nothing depends on how the player moves, which changes from one
     to another, nor on the ball, often not seen at the far end. The raised box only
-    pins down the contact; where it says nothing, the hit itself is the contact.
+    pins down the contact; where it says nothing, the hit itself is the contact, and
+    a hit of the server within ball_contact_s after a raised box is the contact (the
+    box went up for the toss). With the ball (`real_ball`): no serve while the ball
+    is in play (_ball_in_play), and of two serves within same_serve_s the one the
+    ball confirms. Of two serves further apart within quiet_s, the later is the
+    return.
     """
     p = params or SERVE_PARAMS
     if not boxes:
@@ -740,15 +964,22 @@ def detect_serves(boxes, conv, fps, hits, params=None):
         openings += [(c, pid) for c in peaks[pid]
                      if not any(c - quiet <= h[0] < c - p["before_hit_s"] * fps for h in hits)]
 
-    serves = []
+    candidates = []
     last_frame = max(boxes)
     for f, pid in sorted(openings):
         near = [c for c in peaks[pid]
                 if f - p["before_hit_s"] * fps <= c <= f + p["after_hit_s"] * fps]
         contact = near[0] if near else f
+        # The server's own hit soon after a raised box, with no opponent hit between:
+        # the box went up for the toss, the hit is the serve.
+        late = [h[0] for h in hits if h[1] == pid
+                and contact + p["same_serve_s"] * fps < h[0] <= contact + p["ball_contact_s"] * fps]
+        if late and not any(h[1] != pid and contact < h[0] < late[0] for h in hits):
+            close = [c for c in peaks[pid] if abs(c - late[0]) <= p["before_hit_s"] * fps]
+            contact = close[0] if close else late[0]
         if last_frame - contact < p["min_tail_s"] * fps:      # no real peak: the clip just ended
             continue
-        if any(0 <= contact - s[0] < quiet for s in serves):  # a swing after a serve is the return
+        if _ball_in_play(real_ball, boxes, contact, pid, fps, p):
             continue
         stance = max(contact - int(p["stance_s"] * fps), 0)
         start = _nearest_box(boxes, stance, pid)
@@ -760,8 +991,23 @@ def detect_serves(boxes, conv, fps, hits, params=None):
         inside = L_m - y0 if y0 > NET else y0                 # negative: behind the baseline
         if (-p["behind_max_m"] <= inside <= p["inside_max_m"]
                 and np.hypot(x1 - x0, y1 - y0) <= p["still_m"]):
-            serves.append((contact, pid, stance))
-    return serves
+            confirmed = any(h[1] == pid and abs(h[0] - contact) <= p["same_serve_s"] * fps
+                            for h in hits)
+            candidates.append((contact, pid, stance, confirmed))
+
+    # One serve per opening: of two at once the one the ball confirms (else the
+    # first); a later one within quiet_s is the return.
+    serves = []
+    for contact, pid, stance, confirmed in sorted(set(candidates)):
+        clash = [s for s in serves if abs(contact - s[0]) < quiet]
+        if not clash:
+            serves.append((contact, pid, stance, confirmed))
+            continue
+        s = clash[0]
+        if (abs(contact - s[0]) <= p["same_serve_s"] * fps and confirmed and not s[3]
+                and s[1] != pid):
+            serves[serves.index(s)] = (contact, pid, stance, confirmed)
+    return [s[:3] for s in serves]
 
 
 def _swing_frames(boxes, conv, fps, params=None):
@@ -780,8 +1026,9 @@ def _swing_frames(boxes, conv, fps, params=None):
 
 def clip_serves(ball_csv, boxes, conv, fps, params=None):
     """detect_serves on a clip, from the hits on its ball track."""
-    return detect_serves(boxes, conv, fps, detect_hits(load_ball_track(ball_csv), boxes, fps),
-                         params)
+    real = load_real_detections(ball_csv)
+    return detect_serves(boxes, conv, fps, find_contacts(load_ball_track(ball_csv), boxes, fps,
+                                                         real), params, real_ball=real)
 
 
 # ── smashes from the striker's motion ──────────────────────────────────────────
@@ -881,6 +1128,9 @@ CONTACT_PARAMS = {
     "duplicate_s": 0.6,      # closer, two shots of one player are one contact: the ball
                              # cannot reach the opponent and come back in less (volleys
                              # at the net included)
+    "reply_from_s": 0.1,     # a bounce is answered by its player's hit this long after
+                             # it at least (the reply_s below at most), if the ball
+    "over_s": 2.0,           # ...then reaches the other side within this long
     "on_bounce_s": 0.07,     # a contact this close to a bounce (2 frames) is not a shot:
                              # the corner was read as the bounce, after checking what
                              # the ball did next (bounce_detection.label_events)
@@ -888,6 +1138,13 @@ CONTACT_PARAMS = {
                              # after the bounce, if there is one, else where the ball
                              # turns back towards the opponent in that time...
     "turn_back_px": 5.0,     # ...going back by this much (px, 1080p) after the turn
+    "contact_max_h": 0.8,    # around a contact the ball comes this close to the
+                             # player's box, in box heights (arm and racket; 96 % of 98
+                             # labelled shots)...
+    "contact_near_frames": 3,  # ...within this many frames of it (the ball is fast)...
+    "contact_search_s": 0.3, # ...else the contact is where it does, this long around
+    "inferred_margin_s": 0.2,  # an inferred shot is where the ball came closest to the
+                             # player, this long after the shot before and before the next
 }
 
 
@@ -969,7 +1226,9 @@ def no_shot_on_a_bounce(hits, events, fps, keep=(), params=None, real_ball=None)
         if own.empty:
             continue                                   # the ball is on the other side
         t = float(own["frame"].iloc[0])
-        later = [h for h in hits if h[1] == pid and t + tol < h[0] <= t + reply]
+        # Not a later contact that is a bounce read again itself.
+        later = [h for h in hits if h[1] == pid and t + tol < h[0] <= t + reply
+                 and not ((bounces["frame"] - h[0]).abs() <= tol).any()]
         if later:
             continue                                   # that contact is the shot
         after = events[(events["event"] == HIT_OF_PLAYER[pid])
@@ -982,6 +1241,70 @@ def no_shot_on_a_bounce(hits, events, fps, keep=(), params=None, real_ball=None)
         out.append((g, pid, strength))
         ball_at[g] = (float(hit["cx"]), float(hit["cy"]))
     return sorted(out), ball_at
+
+
+def answer_the_bounces(hits, events, fps, params=None):
+    """A bounce is answered by the player on its side: (hits, {added frame: (cx, cy)}).
+
+    The rally order (bounce_detection.label_events) read a hit of that player in
+    the ball's path after the bounce, between reply_from_s and reply_s. Without a
+    contact of theirs there (the far player behind the baseline: a small ball, often
+    lost at the contact; or a high ball read as going back and dropped), the shot is
+    added at that hit, if the ball then goes to the other side (_goes_over): else
+    that "hit" is the ball against the back fence once the point is over.
+    """
+    p = params or CONTACT_PARAMS
+    lo_s, reply = p["reply_from_s"] * fps, p["reply_s"] * fps
+    out, ball_at = list(hits), {}
+    for b in events[events["event"].isin((BOUNCE_NEAR, BOUNCE_FAR))].itertuples():
+        pid = 1 if b.event == BOUNCE_NEAR else 2
+        t = b.frame
+        if any(h[1] == pid and t < h[0] <= t + reply for h in out):
+            continue
+        after = events[(events["event"] == HIT_OF_PLAYER[pid])
+                       & (events["frame"] > t + lo_s) & (events["frame"] <= t + reply)]
+        if after.empty:
+            continue
+        hit = after.iloc[0]
+        if not _goes_over(hit["frame"], pid, events, out, fps, p):
+            continue
+        f = int(round(hit["frame"]))
+        out.append((f, pid, 0.0))
+        ball_at[f] = (float(hit["cx"]), float(hit["cy"]))
+    return sorted(out), ball_at
+
+
+def _goes_over(f, pid, events, hits, fps, params=None):
+    """After a hit of `pid` at f, the ball reaches the other side within over_s: an
+    event (a bounce, a hit) or a contact of that side. A few detections over there
+    are no proof: after a point the players keep handling balls."""
+    p = params or CONTACT_PARAMS
+    end = f + p["over_s"] * fps
+    other = 3 - pid
+    later = events[(events["frame"] > f + 2) & (events["frame"] <= end)]
+    if later["event"].isin((HIT_OF_PLAYER[other], BOUNCE_OF_PLAYER[other])).any():
+        return True
+    return any(h[1] == other and f + 2 < h[0] <= end for h in hits)
+
+
+def no_bounce_on_own_side(hits, events, fps, keep=(), params=None):
+    """A shot sends the ball to the other side: a contact followed by a bounce on the
+    striker's own side (within reply_s, before the opponent's next contact) is the
+    ball going past that player to land, not a hit. A serve or smash stays."""
+    p = params or CONTACT_PARAMS
+    tol, reply = p["on_bounce_s"] * fps, p["reply_s"] * fps
+    bounces = events[events["event"].isin((BOUNCE_NEAR, BOUNCE_FAR))].sort_values("frame")
+    hits = sorted(hits)
+    out = []
+    for f, pid, strength in hits:
+        if f not in keep:
+            reply_at = next((h[0] for h in hits if h[1] != pid and h[0] > f), np.inf)
+            after = bounces[(bounces["frame"] > f + tol)
+                            & (bounces["frame"] <= min(f + reply, reply_at))]
+            if not after.empty and after["event"].iloc[0] == BOUNCE_OF_PLAYER[pid]:
+                continue
+        out.append((f, pid, strength))
+    return out
 
 
 def drop_unanswered_bounces(hits, real_ball, conv, fps, keep=(), params=None):
@@ -1073,6 +1396,127 @@ def fill_missing_hits(hits, events, real_ball, fps, params=None):
         filled.append((f, opponent, 0.0))
         ball_at[f] = (float(turn["cx"]), float(turn["cy"]))
     return sorted(filled), ball_at
+
+
+def _box_distance(ball_xy, box):
+    """Pixels from the ball to a player's box (0 inside it)."""
+    x, y, w, h = box
+    bx, by = ball_xy
+    return float(np.hypot(max(x - bx, 0.0, bx - (x + w)), max(y - by, 0.0, by - (y + h))))
+
+
+def contacts_near_the_ball(hits, inferred, keep, real_ball, boxes, events, fps,
+                           ball_at=None, params=None):
+    """At a contact the ball is within reach of the striker, whatever found it.
+
+    Within contact_near_frames of a contact (or at the position it was placed at)
+    the ball comes at most contact_max_h box heights from the striker's box.
+    Otherwise the contact moves to the frame, within
+    contact_search_s and between the shots around it, where the ball came closest
+    to the striker within that reach, away from any bounce; without one it becomes
+    inferred (place_inferred_on_the_ball looks further). Serves and smashes (`keep`,
+    found from the striker's motion) and a contact with the ball unseen stay.
+    Returns (hits, inferred, {moved frame: (cx, cy)}).
+    """
+    p = params or CONTACT_PARAMS
+    if real_ball is None or real_ball.empty:
+        return hits, inferred, {}
+    ball_at = ball_at or {}
+    tol, search = p["on_bounce_s"] * fps, p["contact_search_s"] * fps
+    bounce_frames = (np.array([]) if events is None else events.loc[
+        events["event"].isin((BOUNCE_NEAR, BOUNCE_FAR)), "frame"].to_numpy(float))
+    frames = real_ball["frame"].to_numpy(float)
+    xy = real_ball[["cx", "cy"]].to_numpy(float)
+    order = sorted(hits)
+    out, still, moved = [], set(inferred), {}
+    for k, (f, pid, strength) in enumerate(order):
+        box = _nearest_box(boxes, f, pid)
+        if f in keep or f in inferred or box is None:
+            out.append((f, pid, strength))
+            continue
+        if f in ball_at:
+            near = [ball_at[f]]
+        else:
+            near = xy[np.abs(frames - f) <= p["contact_near_frames"]]
+            if not len(near):
+                out.append((f, pid, strength))        # the ball unseen: nothing to judge
+                continue
+        if min(_box_distance(b, box) for b in near) <= p["contact_max_h"] * box[3]:
+            out.append((f, pid, strength))
+            continue
+        lo = max(f - search, order[k - 1][0] + tol if k else -np.inf)
+        hi = min(f + search, order[k + 1][0] - tol if k + 1 < len(order) else np.inf)
+        best = None
+        for i in np.flatnonzero((frames >= lo) & (frames <= hi)):
+            g = frames[i]
+            b = _nearest_box(boxes, int(g), pid)
+            if b is None or (len(bounce_frames) and np.abs(bounce_frames - g).min() <= tol):
+                continue
+            d = _box_distance(xy[i], b)
+            if d <= p["contact_max_h"] * b[3] and (best is None or (d, abs(g - f)) < best[0]):
+                best = ((d, abs(g - f)), int(g), (float(xy[i][0]), float(xy[i][1])))
+        if best is not None:
+            out.append((best[1], pid, strength))
+            moved[best[1]] = best[2]
+        else:
+            out.append((f, pid, strength))
+            still.add(f)
+    return sorted(out), still, moved
+
+
+def place_inferred_on_the_ball(hits, inferred, real_ball, boxes, events, fps, params=None):
+    """Put each inferred shot where the ball was seen closest to its player.
+
+    alternate_players adds a missing shot halfway between its neighbours. Where the
+    ball was seen within reach of that player (at most contact_max_h box heights
+    from the box), away from any bounce, the shot is at the closest of those frames
+    instead: a contact the detector
+    missed, now with a frame, so its side and type can be read. Otherwise it stays
+    inferred, but never where the ball is seen away from the player: then it goes to
+    the middle of the longest stretch without the ball (the hit may be hidden there).
+    Returns (hits, inferred, {placed frame: (cx, cy)}).
+    """
+    p = params or CONTACT_PARAMS
+    if real_ball is None or real_ball.empty or not inferred:
+        return hits, inferred, {}
+    tol, margin = p["on_bounce_s"] * fps, p["inferred_margin_s"] * fps
+    bounce_frames = (np.array([]) if events is None else events.loc[
+        events["event"].isin((BOUNCE_NEAR, BOUNCE_FAR)), "frame"].to_numpy(float))
+    frames = real_ball["frame"].to_numpy(float)
+    xy = real_ball[["cx", "cy"]].to_numpy(float)
+    order = sorted(hits)
+    out, still, placed = [], set(), {}
+    for k, (f, pid, strength) in enumerate(order):
+        if f not in inferred:
+            out.append((f, pid, strength))
+            continue
+        lo = order[k - 1][0] + margin if k else f - 2 * margin
+        hi = order[k + 1][0] - margin if k + 1 < len(order) else f + 2 * margin
+        inside = (frames > lo) & (frames < hi)
+        best, far_at_f = None, False
+        for g, ball in zip(frames[inside], xy[inside]):
+            box = _nearest_box(boxes, int(g), pid)
+            if box is None:
+                continue
+            d, reach = _box_distance(ball, box), p["contact_max_h"] * box[3]
+            if abs(g - f) <= 1 and d > reach:
+                far_at_f = True
+            if len(bounce_frames) and np.abs(bounce_frames - g).min() <= tol:
+                continue
+            if d <= reach and (best is None or (d, abs(g - f)) < best[0]):
+                best = ((d, abs(g - f)), int(g), (float(ball[0]), float(ball[1])))
+        if best is not None:
+            out.append((best[1], pid, strength))
+            placed[best[1]] = best[2]
+            continue
+        if far_at_f:
+            seen = np.r_[lo, frames[inside], hi]
+            gap = int(np.argmax(np.diff(seen)))
+            if seen[gap + 1] - seen[gap] > 2:
+                f = int(round((seen[gap] + seen[gap + 1]) / 2))
+        out.append((f, pid, strength))
+        still.add(f)
+    return sorted(out), still, placed
 
 
 def _inferred_off_bounces(hits, inferred, events, fps, params=None):
@@ -1506,7 +1950,8 @@ def analyze_shots(track, boxes, conv, fps, hands, min_gap_s=0.5,
                   f"frames [{p0},{p1}] - frame numbering mismatch between the "
                   f"ball CSV and the players CSV; no shots can be detected.")
 
-    hits = detect_hits(track, boxes, fps, min_gap_s=min_gap_s,
+    hits = detect_contacts(real_ball, boxes, fps) if real_ball is not None else detect_hits(
+        track, boxes, fps, min_gap_s=min_gap_s,
                        vy_min=vy_min, acc_thr=acc_thr, win=win,
                        reversal_look=reversal_look,
                        reversal_vy_frac=reversal_vy_frac)
@@ -1515,7 +1960,7 @@ def analyze_shots(track, boxes, conv, fps, hands, min_gap_s=0.5,
     # "shots" during the toss are the toss release, not contacts: replace them
     # with the serve contact.
     if serves is None:
-        serves = detect_serves(boxes, conv, fps, hits)
+        serves = detect_serves(boxes, conv, fps, hits, real_ball=real_ball)
     serve_starts = {c: start for c, _, start in serves}
     for contact, pid, _ in serves:
         lo, hi = contact - SERVE_PARAMS["toss_s"] * fps, contact + 0.3 * fps
@@ -1533,6 +1978,9 @@ def analyze_shots(track, boxes, conv, fps, hands, min_gap_s=0.5,
             hits.append((contact, pid, 0.0))
             smash_frames.add(contact)
     hits.sort()
+    keep = {*serve_starts, *smash_frames}
+    if real_ball is not None:
+        hits = ball_cannot_get_there(hits, boxes, conv, fps, keep, real_ball=real_ball)
     ball_at = {}
     if events is not None:
         hits, ball_at = move_contacts_off_bounces(hits, events, fps, min_gap_s)
@@ -1544,17 +1992,28 @@ def analyze_shots(track, boxes, conv, fps, hands, min_gap_s=0.5,
                                        {*serve_starts, *smash_frames})
         hits = keep_last_contact_on_one_side(hits, real_ball, boxes, conv, fps,
                                              {*serve_starts, *smash_frames})
-        hits, added_hits = fill_missing_hits(hits, events, real_ball, fps)
-        ball_at.update(added_hits)
-        hits, off_bounce = no_shot_on_a_bounce(hits, events, fps,
-                                               {*serve_starts, *smash_frames},
-                                               real_ball=real_ball)
+        # A contact on a bounce goes before a shot is filled in for the opponent:
+        # read as a shot, it would ask for one between it and the true hit.
+        hits, off_bounce = no_shot_on_a_bounce(hits, events, fps, keep, real_ball=real_ball)
         ball_at.update(off_bounce)
         moved |= set(off_bounce)
+        hits, replies = answer_the_bounces(hits, events, fps)
+        ball_at.update(replies)
+        hits = no_bounce_on_own_side(hits, events, fps, keep)
+        hits, added_hits = fill_missing_hits(hits, events, real_ball, fps)
+        ball_at.update(added_hits)
     else:
-        added_hits = {}
+        added_hits, replies = {}, {}
     # Within a point the players alternate: drop doubles, infer what is still missing.
-    hits, inferred = alternate_players(hits, fps, {*serve_starts, *smash_frames})
+    hits, inferred = alternate_players(hits, fps, keep)
+    # The ball is within reach of the striker at every contact (serves and smashes
+    # aside); an inferred shot goes where it came closest to them.
+    hits, inferred, near_ball = contacts_near_the_ball(
+        hits, inferred, {*serve_starts, *smash_frames}, real_ball, boxes, events, fps, ball_at)
+    hits, inferred, placed = place_inferred_on_the_ball(hits, inferred, real_ball, boxes,
+                                                        events, fps)
+    near_ball.update(placed)
+    ball_at.update(near_ball)
     if events is not None and inferred:
         hits, inferred = _inferred_off_bounces(hits, inferred, events, fps)
 
@@ -1672,6 +2131,8 @@ def analyze_shots(track, boxes, conv, fps, hands, min_gap_s=0.5,
             type_rule, stroke_source = "inferred", ""
         contact_source = ("serve" if is_serve else "smash" if is_smash
                           else "inferred" if is_inferred else "from_flight" if f in added_hits
+                          else "bounce_reply" if f in replies
+                          else "nearest_ball" if f in near_ball
                           else "moved_off_bounce" if f in moved else "ball")
 
         # CAVEAT: to_meters uses the ground homography but the ball is airborne at

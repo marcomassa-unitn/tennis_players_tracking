@@ -113,7 +113,7 @@ writing the overlay video ([`notebooks/realtime_run_kaggle.ipynb`](notebooks/rea
 | Ball found | 79 % of the frames (57–98 %), 85 % of those that are not repeats (68–98 %); offline 75 % (57–95 %) |
 | Bounces, shots | 216 bounces, 254 shots |
 | Speed | 22.6 fps (19.3–26.1), frame time 33 ms at the median |
-| Delay | ball 0.5 s, bounces 1 s, shots 4 s |
+| Delay | ball 0.5 s, bounces 2 s, shots 4 s |
 
 The ball is found on 90–98 % of the frames of the first nine clips (most of them
 used for training) and on 57–81 % of the thirteen newer ones, on other courts
@@ -189,11 +189,16 @@ the other over the whole clip; the real-time one runs them frame by frame (see
 
 1. **Court detection** ([`tracking/court_tracking.py`](tracking/court_tracking.py)).
    Line pixels are pixels brighter than their neighbours a few pixels away,
-   which keeps thin, dim lines and drops large bright areas. A Hough transform
+   which keeps thin, dim lines and drops large bright areas; in a hard shadow a
+   white line is darker than the sunlit court, so there it only has to be twice as
+   bright as the court around it. A Hough transform
    gives candidate lines. Every pair of horizontal and pair of oblique
    candidates, matched to the court model's lines, defines a homography. It is
    scored by projecting the whole model, doubles alleys included, onto the line
-   pixels. The best hypothesis is refined by refitting every line on its own
+   pixels, if its shape is one a camera behind the near baseline can see: the far
+   baseline above the net and shorter than the near one, but not squeezed (a model
+   whose far half collapses onto the white net mesh matches lines too). The best
+   hypothesis is refined by refitting every line on its own
    pixels. Several frames are tried, which handles fade-ins and occlusions.
    The run fails, rather than saving wrong keypoints, if no frame matches the
    model well enough. An overlay image is saved next to the CSV to check the
@@ -272,15 +277,40 @@ the other over the whole clip; the real-time one runs them frame by frame (see
    player's hit. Where the ball is lost in that second the bounce stands, since the
    hit may be hidden there.
 7. **Shot analysis** ([`analysis/shot_analysis.py`](analysis/shot_analysis.py)).
-   - **Contacts.** Persistent reversals of the vertical velocity and acceleration
-     peaks of the ball, kept only when the ball is near a player. A contact on a
+   - **Contacts.** Where the ball turns near a player, read on the detections
+     themselves (no filled gaps, no smoothing: they round off the very corner).
+     At each detection within reach of a player the velocities before and after it
+     are fitted over 6 frames: a contact turns the ball by 60 degrees or more, or
+     reverses it sideways, with a velocity jump of at least 0.06 box heights per
+     frame. No single sign is required: a vertical reversal comes with most shots
+     but with most bounces too, and a lob by the far player may keep going up the
+     picture. Against 124 hand-marked contacts (`annotate.py contacts`), 85 % are
+     placed within a frame (72 % with the earlier vertical-reversal detector) and
+     96 % within 6. The ball must have time to cross between two shots of the two
+     players (at 50 m/s at most). Of two contacts too close, the striker is the
+     player the ball came to before both and went away from after them: at the net
+     the ball is within reach of both, and the other's turn may look stronger.
+     Without such a turn, the stronger contact stays. A
+     contact on a
      bounce of the striker's own side moves to the hit after it, and a contact must
      send the ball towards the opponent. No shot lies within 2 frames of a bounce:
      the bounce was checked against what the ball did next, so such a contact moves
-     to the striker's next contact or hit within a second, or else to where the
-     ball turns back towards the opponent in that second (a hit seen neither as a
-     contact nor as a corner). Without any it goes: a bounce nobody hit, as at the
-     end of a point.
+     to the striker's next contact (one not on a bounce itself) or hit within a
+     second, or else to where the ball turns back towards the opponent in that
+     second (a hit seen neither as a contact nor as a corner). Without any it goes:
+     a bounce nobody hit, as at the end of a point. This is settled before a missed
+     shot is filled in for the opponent: a bounce read as a shot would ask for one
+     between it and the true hit. A bounce is answered: when the rally order reads
+     a hit of that side's player in the ball's path 0.1 to 1 s after it, with no
+     contact of theirs there, the shot is added at that hit, if within 2 s an event
+     or a contact on the other side shows the ball got there (else it was the ball
+     against the back fence once the point was over). The far player behind the
+     baseline is a small ball, often lost right at the contact, and a high ball
+     seems to go backwards on the ground plane: without this their shot was missing
+     and the bounce before it was all that showed. A shot never lands on the striker's own side: a
+     contact followed by a bounce there (within a second, before the opponent plays)
+     is the ball going past that player to land. On the 8 clips with hand-marked
+     contacts no shot is left without a true contact, down from 6.
    - **The players alternate.** Two shots of one player less than 0.6 s apart are
      one contact counted twice. Further apart, the opponent's shot in between was
      missed and is added, from the events or from where the ball turned back,
@@ -288,9 +318,23 @@ the other over the whole clip; the real-time one runs them frame by frame (see
      reach, or out of sight long enough to go there and back. Otherwise the ball
      never left the player (a lob they run after, a bounce out of sight), and only
      their later shot is kept.
+   - **The ball is at the striker.** At every contact but a serve or a smash
+     (found from the striker's motion) the ball comes within 0.8 box heights of the
+     striker's box within 3 frames of it (arm and racket; so it does at 96 % of 98
+     labelled shots). A contact away from the ball moves
+     to the frame within 0.3 s where the ball came closest to the striker, away
+     from a bounce. A shot still missing goes where the ball was seen closest to
+     that player between the shots around it, and its side and type are then read
+     as for any shot. Without such a frame it is inferred, its type unknown, but
+     never where the ball is seen away from the player: in the longest stretch
+     without the ball, else halfway.
    - **Serve.** The opening shot of a point: the first after a quiet spell, by a
      player standing still on their baseline, with the arm and racket raised. It
-     needs no ball, often not seen at the far end.
+     needs no ball, often not seen at the far end, but where the ball is seen it
+     decides: no serve while the ball was in play in the 2.5 s before (seen away
+     from the server: a lob lost from sight leaves a quiet spell too), the
+     server's own hit within 1 s of the raised arm is the contact (the arm went up
+     for the toss), and of two serves at once the one the ball confirms is kept.
    - **Smash.** The same raised arm inside the court, with the ball seen coming
      down from above the player in the second before. A hit the ball shows close
      by wins over it.
@@ -375,7 +419,8 @@ untracked. `--court` and `--background` take known ones.
    before (25 fps footage at 30 fps, found from a cadence of near-zero frame
    differences) is not read: nothing moved there.
 3. **Bounces and shots**: the offline functions run every second on the last 10 s
-   in a worker thread. A bounce is committed once it is 1 s old, a shot once it is
+   in a worker thread. A bounce is committed once it is 2 s old (whether it was a
+   bounce or a hit shows in the second after it), a shot once it is
    4 s old, and never on a committed bounce. This stage reads only the final ball
    positions and the player detections, which the run saves: after a change to
    the rules, [`realtime/replay_analysis.py`](realtime/replay_analysis.py) runs it
@@ -613,7 +658,7 @@ ruff check .    # lint
   camera cuts must be trimmed beforehand, and the court is fitted once.
 - **Real time is not yet at video rate.** About 23 fps on a T4 for 30 fps video:
   the court-tile search while the ball is lost and the colour fallback cost the
-  most. Bounces are known 1 s after they happen, shots 4 s after.
+  most. Bounces are known 2 s after they happen, shots 4 s after.
 - **Players stay in their half.** Identities come from the court half, which
   holds in singles play; a player crossing the net (rare) would swap IDs.
 - **Player positions are noisy.** They come from the bottom edge of the box, which

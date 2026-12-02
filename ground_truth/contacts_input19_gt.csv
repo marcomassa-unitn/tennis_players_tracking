@@ -1,0 +1,16 @@
+frame,player_id,status,run_frame
+4,2,seen,4
+26,1,seen,26
+57,2,seen,59
+95,1,seen,95
+130,2,seen,130
+167,1,seen,165
+206,2,seen,206
+243,1,seen,243
+272,2,seen,274
+312,1,seen,312
+373,2,seen,362
+401,1,seen,400
+425,2,seen,425
+443,1,seen,443
+452,2,not_a_shot,452

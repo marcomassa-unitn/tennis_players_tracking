@@ -49,8 +49,8 @@ from analysis.shot_analysis import (
     _ball_near_player,
     _nearest_box,
     _px_per_metre,
-    detect_hits,
     detect_serves,
+    find_contacts,
     load_ball_track,
     load_player_boxes,
     load_real_detections,
@@ -462,9 +462,9 @@ def clip_events(ball_csv, boxes, conv, fps, params=None, times=None):
     Without `times`, the repeated frames come from the frames CSV beside the ball
     CSV, else from the track (utils.frame_times).
     """
-    contacts = detect_hits(load_ball_track(ball_csv), boxes, fps)
-    serves = detect_serves(boxes, conv, fps, contacts)
     real = load_real_detections(ball_csv)
+    contacts = find_contacts(load_ball_track(ball_csv), boxes, fps, real)
+    serves = detect_serves(boxes, conv, fps, contacts, real_ball=real)
     if times is None:
         times = frame_times_beside(ball_csv, real)
     return detect_events(real, boxes, conv, fps, serves, params, times, contacts)

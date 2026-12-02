@@ -47,7 +47,10 @@ MODEL_STEP_M = 0.2                                   # sampling step along model
 
 # ── Line-pixel detector (values for 1080p, scaled with the frame height) ──────
 LINE_TAU_PX = 8          # max half-width of a line
-LINE_MIN_LUMA = 110      # min brightness of a line pixel
+LINE_MIN_LUMA = 110      # min brightness of a line pixel...
+LINE_SHADOW_RATIO = 2.0  # ...or this many times the court around it, in a shadow:
+LINE_SHADOW_MIN = 50     # ...lines of luma 90 on a court of 30 (at least this)
+LINE_BG_PX = 41          # size of the "court around it" window
 LINE_MIN_CONTRAST = 18   # min brightness gap to the neighbours at +-tau
 LINE_MAX_SAT = 170       # court lines are white: reject saturated colours (on clay
                          # they are dusty orange: 90 lost half of them)
@@ -65,6 +68,9 @@ MIN_MODEL_POINTS = 200   # min model points inside the frame (court big enough)
 MIN_COURT_HEIGHT = 0.15  # baseline to baseline, at least this fraction of the frame
                          # height: a model squeezed onto the net tape or a banner
                          # matches a white line, but is no court
+MIN_FAR_TO_NEAR = 0.25   # the far baseline, seen from behind the near one, is shorter
+MAX_FAR_TO_NEAR = 1.05   # than it, but not squeezed: a model whose far half collapses
+                         # onto the net post (its mesh is all white) matches lines too
 FRAMES_TO_TRY = 6        # frames sampled over the first half of the clip
 
 # ── Playback ──────────────────────────────────────────────────────────────────
@@ -98,7 +104,13 @@ def line_pixel_mask(frame):
 
     horizontal = brighter_than(tau, 1) & brighter_than(-tau, 1)
     vertical = brighter_than(tau, 0) & brighter_than(-tau, 0)
-    mask = (luma > LINE_MIN_LUMA) & (sat < LINE_MAX_SAT) & (horizontal | vertical)
+    # Bright enough: above LINE_MIN_LUMA, or well above the court around it where a
+    # shadow darkens both (a white line in shadow is dimmer than a sunlit court).
+    k = max(3, int(round(LINE_BG_PX * scale)) | 1)
+    around = cv2.blur(luma.astype(np.float32), (k, k))
+    bright = (luma > LINE_MIN_LUMA) | ((luma > LINE_SHADOW_MIN)
+                                       & (luma > LINE_SHADOW_RATIO * around))
+    mask = bright & (sat < LINE_MAX_SAT) & (horizontal | vertical)
     # np.roll wraps around: drop the borders it contaminates.
     mask[:tau], mask[-tau:], mask[:, :tau], mask[:, -tau:] = False, False, False, False
     return mask.astype(np.uint8) * 255
@@ -255,7 +267,8 @@ def fit_court_model(mask, chunk=3000):
     best = (-np.inf, None, 0, 0)
     for s in range(0, len(Hs), chunk):
         score, n_hit, n_in = _score(Hs[s:s + chunk], dist, radius)
-        score = np.where(_court_height(Hs[s:s + chunk]) >= MIN_COURT_HEIGHT * h, score, -np.inf)
+        sane = (_court_height(Hs[s:s + chunk]) >= MIN_COURT_HEIGHT * h) & _plausible(Hs[s:s + chunk])
+        score = np.where(sane, score, -np.inf)
         k = int(np.argmax(score))
         if score[k] > best[0]:
             best = (score[k], Hs[s + k], n_hit[k], n_in[k])
@@ -263,6 +276,26 @@ def fit_court_model(mask, chunk=3000):
     if not np.isfinite(score) or n_in < MIN_MODEL_POINTS:
         return None, 0.0
     return H, n_hit / n_in
+
+
+def _plausible(Hs):
+    """True per homography whose projected court could be seen by a broadcast camera
+    behind the near baseline: far baseline, net and near baseline in that order down
+    the picture, the far baseline MIN_FAR_TO_NEAR..MAX_FAR_TO_NEAR as long as the
+    near one."""
+    P = np.array([[0.0, 0.0, 1.0], [W_m, 0.0, 1.0], [0.0, L_m / 2, 1.0], [W_m, L_m / 2, 1.0],
+                  [0.0, L_m, 1.0], [W_m, L_m, 1.0]]).T
+    proj = Hs @ P
+    z = proj[:, 2]
+    ok = (z > 1e-6).all(axis=1)
+    z = np.where(np.abs(z) > 1e-9, z, 1e-9)
+    x, y = proj[:, 0] / z, proj[:, 1] / z
+    far = np.hypot(x[:, 1] - x[:, 0], y[:, 1] - y[:, 0])
+    near = np.hypot(x[:, 5] - x[:, 4], y[:, 5] - y[:, 4])
+    ratio = far / np.maximum(near, 1e-9)
+    y_far, y_net, y_near = (y[:, 0] + y[:, 1]) / 2, (y[:, 2] + y[:, 3]) / 2, (y[:, 4] + y[:, 5]) / 2
+    return (ok & (ratio >= MIN_FAR_TO_NEAR) & (ratio <= MAX_FAR_TO_NEAR)
+            & (y_far < y_net) & (y_net < y_near))
 
 
 def _court_height(Hs):

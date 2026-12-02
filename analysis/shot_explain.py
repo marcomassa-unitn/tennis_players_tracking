@@ -53,9 +53,13 @@ CONTACT_SOURCES = {
     "serve": "the server's motion (still on the baseline, arm raised)",
     "smash": "the striker's motion (arm raised inside the court)",
     "from_flight": "added: missing between two shots of one player, where the ball turned",
+    "bounce_reply": "added: the reply to a bounce on the striker's side, at the hit read "
+                    "from the ball's path (no contact of theirs found there)",
     "moved_off_bounce": "moved off a bounce on the striker's side to the hit after it "
                         "(no shot within 2 frames of a bounce)",
     "inferred": "inferred: the players alternate, a shot was missing (frame guessed)",
+    "nearest_ball": "placed where the ball came closest to the player (within 0.8 box "
+                    "heights): the contact found was away from the ball, or missing",
 }
 LOST_WHY = {
     "next_shot_soon": "the next shot came too soon",

@@ -1,0 +1,15 @@
+frame,player_id,label
+24,1,serve
+53,2,slice
+88,1,flat
+218,1,smash
+246,2,lob
+316,1,not_a_shot
+346,2,smash
+428,1,not_a_shot
+434,2,not_a_shot
+453,1,volley
+483,2,lob
+566,1,smash
+711,2,lob
+780,1,flat

@@ -71,5 +71,5 @@ def clip_hands(video: str, p1=None, p2=None) -> tuple:
 
 
 def ground_truth_path(kind: str, video: str) -> str:
-    """Annotation file of a clip; `kind` is players, court, ball, bounce or shots."""
+    """Annotation file of a clip; `kind` is players, court, ball, bounce, shots or contacts."""
     return os.path.join(GROUND_TRUTH_DIR, f"{kind}_{clip_stem(video)}_gt.csv")

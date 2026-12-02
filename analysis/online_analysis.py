@@ -33,15 +33,16 @@ from analysis.shot_analysis import (
     CONTACT_PARAMS,
     analyze_shots,
     ball_track_from_frame,
-    detect_hits,
     detect_serves,
+    find_contacts,
     real_detections_from_frame,
 )
 from tracking.ball_tracking import BALL_COLUMNS, fill_gaps
 
 WINDOW_S = 10.0
 EVERY_S = 1.0
-EVENT_LAG_S = 1.0
+EVENT_LAG_S = 2.0          # a bounce is told from a hit by what the ball does in the
+                           # second after it (bounce_detection: reply_s)
 SHOT_LAG_S = 4.0
 DEDUP_FRAMES = 4
 MIN_POINTS = 12            # real ball positions in the window before it is analysed
@@ -76,8 +77,8 @@ def analyse_window(ball, boxes, conv, fps, hands, times=None):
     if len(real) < MIN_POINTS or not boxes:
         return None, None
     track = ball_track_from_frame(ball)
-    contacts = detect_hits(track, boxes, fps)
-    serves = detect_serves(boxes, conv, fps, contacts)
+    contacts = find_contacts(track, boxes, fps, real)
+    serves = detect_serves(boxes, conv, fps, contacts, real_ball=real)
     events = detect_events(real, boxes, conv, fps, serves, times=times, contacts=contacts)
     shots = analyze_shots(track, boxes, conv, fps, hands, events=events, real_ball=real,
                           serves=serves)

@@ -517,3 +517,142 @@ def test_a_shot_on_a_bounce_moves_to_where_the_ball_turns_back():
     # The ball going on the same way (nobody hits it): the shot goes.
     still = ball.assign(cy=[300.0 - 4.0 * (f - 330) for f in frames])
     assert no_shot_on_a_bounce([(331, 2, 1.0)], events, 30.0, real_ball=still)[0] == []
+
+
+def test_an_inferred_shot_goes_where_the_ball_came_closest():
+    from analysis.shot_analysis import place_inferred_on_the_ball
+    boxes = {f: {1: (580.0, 600.0, 60.0, 180.0), 2: (880.0, 220.0, 30.0, 90.0)}
+             for f in range(0, 120)}
+    frames = list(range(10, 110))
+    # The ball goes from the far player to the near one and back: closest to the
+    # near player at frame 62, 52 px from the box.
+    cx = [900.0 - 4.0 * (f - 10) if f <= 62 else 692.0 + 4.0 * (f - 62) for f in frames]
+    cy = [300.0 + 6.0 * (f - 10) if f <= 62 else 612.0 - 6.0 * (f - 62) for f in frames]
+    ball = pd.DataFrame({"frame": frames, "cx": cx, "cy": cy})
+    no_events = pd.DataFrame(columns=["frame", "event"])
+    hits = [(10, 2, 1.0), (55, 1, 0.0), (100, 2, 1.0)]       # 55: inferred halfway
+    out, still, placed = place_inferred_on_the_ball(hits, {55}, ball, boxes, no_events, 30.0)
+    assert (62, 1, 0.0) in out and not still and placed[62] == (692.0, 612.0)
+    # The ball never near the near player: still inferred, not where it is seen far.
+    far = ball.assign(cx=1200.0, cy=200.0)
+    far = far[(far["frame"] < 40) | (far["frame"] > 50)]       # unseen 40-50
+    out, still, placed = place_inferred_on_the_ball(hits, {55}, far, boxes, no_events, 30.0)
+    assert not placed and still == {45} and (45, 1, 0.0) in out
+
+
+def test_the_shape_of_a_ball_unseen_after_the_contact_is_neutral():
+    from analysis.shot_analysis import _bowback
+    assert _bowback(np.full(26, np.nan)) == 0.0
+    assert _bowback(np.r_[np.nan, 500.0, np.full(24, np.nan)]) == 0.0
+
+
+def _two_players(conv, contact1, contact2, last=150):
+    boxes = _server_boxes(conv, 1, 0, last, contact1)
+    for f, players in _server_boxes(conv, 2, 0, last, contact2).items():
+        boxes[f].update(players)
+    return boxes
+
+
+def test_two_serves_at_once_keep_the_one_the_ball_confirms(conv):
+    boxes = _two_players(conv, 41, 40)
+    # The ball says player 1 served (their hit at 41), though player 2's arm went
+    # up a frame earlier: one serve, player 1's.
+    assert [s[:2] for s in detect_serves(boxes, conv, 30.0, [(41, 1, 1.0)])] == [(41, 1)]
+    # Without the ball, the first.
+    assert [s[:2] for s in detect_serves(boxes, conv, 30.0, [])] == [(40, 2)]
+
+
+def test_no_serve_while_the_ball_is_in_play(conv):
+    boxes = _server_boxes(conv, 1, 0, 150, 67)
+    # The ball flies on the far half in the second before: a rally shot.
+    rally = _ball_from(conv, range(25, 60), 2.0, 6.0)
+    assert detect_serves(boxes, conv, 30.0, [], real_ball=rally) == []
+    # The ball tossed above the server: a serve.
+    x, y, w, h = boxes[50][1]
+    toss = pd.DataFrame({"frame": range(30, 64), "cx": x + w / 2, "cy": y - 20.0})
+    assert [s[0] for s in detect_serves(boxes, conv, 30.0, [], real_ball=toss)] == [67]
+
+
+def test_the_servers_hit_after_the_toss_is_the_serve(conv):
+    boxes = _server_boxes(conv, 1, 0, 150, 40)
+    # The arm went up at 40 for the toss; the server hits the ball at 62.
+    assert [s[0] for s in detect_serves(boxes, conv, 30.0, [(62, 1, 1.0)])] == [62]
+
+
+def _straight(frames, start, step):
+    return pd.DataFrame({"frame": frames, "cx": [start[0] + step[0] * (f - frames[0]) for f in frames],
+                         "cy": [start[1] + step[1] * (f - frames[0]) for f in frames]})
+
+
+def test_a_contact_is_where_the_ball_turns_near_a_player():
+    from analysis.shot_analysis import detect_contacts
+    boxes = {f: {1: (900.0, 600.0, 80.0, 200.0)} for f in range(0, 80)}
+    # Down the picture to the near player, then away and to the side: a hit at 40.
+    ball = pd.concat([_straight(list(range(20, 41)), (700.0, 300.0), (12.0, 18.0)),
+                      _straight(list(range(41, 60)), (952.0, 642.0), (-4.0, -22.0))])
+    found = detect_contacts(ball, boxes, 30.0)
+    assert len(found) == 1 and found[0][1] == 1 and abs(found[0][0] - 40) <= 1
+    # The same ball flying on past the player: no contact.
+    flying = _straight(list(range(20, 60)), (700.0, 300.0), (6.0, 10.0))
+    assert detect_contacts(flying, boxes, 30.0) == []
+
+
+def test_the_ball_cannot_cross_the_court_in_a_few_frames(conv):
+    from analysis.shot_analysis import ball_cannot_get_there
+    boxes = _two_players(conv, 1000, 1000, last=200)          # at the two baselines
+    hits = [(100, 1, 0.3), (106, 2, 0.1), (140, 2, 0.2)]
+    # 24 m in 6 frames is 120 m/s: player 2's "shot" at 106 is not one.
+    assert ball_cannot_get_there(hits, boxes, conv, 30.0) == [(100, 1, 0.3), (140, 2, 0.2)]
+    assert ball_cannot_get_there(hits, boxes, conv, 30.0, keep={106}) == [(106, 2, 0.1),
+                                                                       (140, 2, 0.2)]
+
+
+def test_of_two_contacts_too_close_the_striker_is_where_the_ball_turns(conv):
+    from analysis.shot_analysis import ball_cannot_get_there
+    boxes = _two_players(conv, 1000, 1000, last=200)
+    hits = [(100, 2, 0.6), (103, 1, 0.3)]
+    # The ball comes down to player 1 and goes back up: player 1 hit it, though
+    # player 2's turn looked stronger (at the net the ball is near both).
+    ball = pd.concat([_ball_from(conv, list(range(85, 102)), 5.0, 20.0),
+                      _ball_from(conv, list(range(104, 118)), 20.0, 8.0)])
+    assert ball_cannot_get_there(hits, boxes, conv, 30.0, real_ball=ball) == [(103, 1, 0.3)]
+    # Without the ball, or with a ball flying on without turning: the stronger.
+    assert ball_cannot_get_there(hits, boxes, conv, 30.0) == [(100, 2, 0.6)]
+    flying = _ball_from(conv, list(range(85, 118)), 5.0, 22.0)
+    assert ball_cannot_get_there(hits, boxes, conv, 30.0, real_ball=flying) == [(100, 2, 0.6)]
+
+
+def test_a_shot_never_lands_on_the_strikers_own_side():
+    from analysis.shot_analysis import no_bounce_on_own_side
+    hits = [(100, 1, 1.0), (110, 2, 0.5)]
+    # Player 1 hits, the ball passes by player 2 and lands on their side: no shot.
+    own = _events((125.0, 500, 300, 10.0, 0.5, BOUNCE_FAR))
+    assert no_bounce_on_own_side(hits, own, 30.0) == [(100, 1, 1.0)]
+    assert no_bounce_on_own_side(hits, own, 30.0, keep={110}) == hits
+    # Landing on player 1's side, or after player 1 played again: a shot.
+    other = _events((125.0, 500, 700, 10.0, 0.5, BOUNCE_NEAR))
+    assert no_bounce_on_own_side(hits, other, 30.0) == hits
+    again = hits + [(120, 1, 0.5)]
+    assert no_bounce_on_own_side(again, own, 30.0) == again
+
+
+def test_a_bounce_is_answered_by_the_hit_read_after_it():
+    from analysis.shot_analysis import HIT_NEAR, answer_the_bounces
+    # Player 2's hit seen only in the ball's path, after the bounce on their side,
+    # and the ball then lands on player 1's side: the shot is added there.
+    events = _events((100.0, 500, 300, 10.0, 0.5, BOUNCE_FAR),
+                     (112.4, 520, 280, 3.0, 9.0, HIT_FAR),
+                     (150.0, 600, 700, 10.0, 0.5, BOUNCE_NEAR))
+    hits, ball_at = answer_the_bounces([(70, 1, 1.0)], events, 30.0)
+    assert hits == [(70, 1, 1.0), (112, 2, 0.0)] and ball_at == {112: (520.0, 280.0)}
+    # A contact of theirs already answers it.
+    assert answer_the_bounces([(70, 1, 1.0), (110, 2, 0.5)], events, 30.0)[0] == [
+        (70, 1, 1.0), (110, 2, 0.5)]
+    # Nothing on the other side after it: the ball against the back fence, no shot.
+    alone = events[events["event"] != BOUNCE_NEAR]
+    assert answer_the_bounces([(70, 1, 1.0)], alone, 30.0)[0] == [(70, 1, 1.0)]
+    # A hit event of the other player is no answer.
+    other = _events((100.0, 500, 300, 10.0, 0.5, BOUNCE_FAR),
+                    (112.4, 520, 280, 3.0, 9.0, HIT_NEAR),
+                    (150.0, 600, 700, 10.0, 0.5, BOUNCE_NEAR))
+    assert answer_the_bounces([(70, 1, 1.0)], other, 30.0)[0] == [(70, 1, 1.0)]

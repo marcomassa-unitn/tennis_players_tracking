@@ -26,6 +26,13 @@ Three modes:
            type (flat, slice, dropshot, lob, volley, smash, serve, not a shot,
            unsure). Output CSV: frame,player_id,label. Resumes an existing file.
 
+  contacts — for every shot the pipeline found, step to the frame where the ball
+           meets the racket: the true contact frame, independent of where the run
+           put the shot (the types are labelled in the shots mode). Shots the run
+           missed can be added. Output CSV: frame,player_id,status,run_frame
+           (status: seen; hidden = the contact cannot be seen, the frame is a
+           guess; not_a_shot; added = missed by the run). Resumes an existing file.
+
 Usage (from project root):
     python evaluation/annotate.py boxes --video data/input2.mp4 \\
         --step 30 --output ground_truth/players_input2_gt.csv
@@ -43,6 +50,9 @@ Usage (from project root):
 
     # the shots of the real-time results (--results outputs for the offline ones):
     python evaluation/annotate.py shots --video data/input22.mp4
+
+    # the true contact frame of every shot (and the missed ones):
+    python evaluation/annotate.py contacts --video data/input22.mp4
 
 Keys (boxes mode, inside the OpenCV ROI selector):
     draw with the mouse, ENTER/SPACE = confirm box, c = cancel selection
@@ -563,6 +573,163 @@ def annotate_shots(video, shots_csv, output, players_csv=None, ball_csv=None):
 
 # ── main ───────────────────────────────────────────────────────────────────────
 
+# ── contacts: the true frame of each shot ──────────────────────────────────────
+
+CONTACT_LEAD = 15     # the shot opens this many frames before the run's contact
+CONTACT_INSET = 360   # px of the zoom on the striker
+CONTACT_COLUMNS = ["frame", "player_id", "status", "run_frame"]
+
+
+def load_contact_labels(path):
+    """{key: row} of a contacts CSV; key = the run's frame, or ("added", frame, pid)."""
+    if not os.path.exists(path):
+        return {}
+    out = {}
+    with open(path, newline="") as f:
+        for r in csv.DictReader(f):
+            row = {"frame": int(r["frame"]), "player_id": int(r["player_id"]),
+                   "status": r["status"],
+                   "run_frame": int(r["run_frame"]) if r["run_frame"] else None}
+            key = (row["run_frame"] if row["run_frame"] is not None
+                   else ("added", row["frame"], row["player_id"]))
+            out[key] = row
+    return out
+
+
+def save_contact_labels(path, labels):
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    rows = sorted(labels.values(), key=lambda r: (r["frame"], r["player_id"]))
+    with open(path, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(CONTACT_COLUMNS)
+        for r in rows:
+            w.writerow([r["frame"], r["player_id"], r["status"],
+                        "" if r["run_frame"] is None else r["run_frame"]])
+
+
+def _zoom(frame, box, size=CONTACT_INSET):
+    """A square zoom on a player box (full-resolution frame), or None."""
+    if box is None:
+        return None
+    x, y, w, h = box
+    half = int(max(h * 0.9, 60))
+    cx, cy = int(x + w / 2), int(y + h / 2)
+    H, W = frame.shape[:2]
+    x0, y0 = max(0, cx - half), max(0, cy - half)
+    x1, y1 = min(W, cx + half), min(H, cy + half)
+    if x1 - x0 < 10 or y1 - y0 < 10:
+        return None
+    return cv2.resize(frame[y0:y1, x0:x1], (size, size), interpolation=cv2.INTER_CUBIC)
+
+
+def annotate_contacts(video, shots_csv, output, players_csv=None, ball_csv=None):
+    """Mark the true contact frame of every shot the run found (types: the shots mode).
+
+    a/d = -/+1 frame, w/s = +/-5, ENTER = the contact is on this frame, h = the
+    contact is hidden (this frame is a guess), x = not a shot, 1/2 = add a shot of
+    P1/P2 the run missed, on this frame; n/b = next/previous shot; q = save and quit.
+    """
+    with open(shots_csv, newline="") as f:
+        shots = sorted((int(r["frame"]), int(r["player_id"])) for r in csv.DictReader(f))
+    if not shots:
+        raise SystemExit(f"No shots in {shots_csv}")
+    cap = cv2.VideoCapture(video)
+    if not cap.isOpened():
+        raise RuntimeError(f"Cannot open video: {video}")
+    n_total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    boxes, ball = _player_boxes(players_csv), _ball_points(ball_csv)
+    labels = load_contact_labels(output)
+    print(f"{len(shots)} shots, {sum(1 for s in shots if s[0] in labels)} already marked.")
+    print("a/d = -/+1 frame  w/s = +/-5  ENTER = contact here  h = contact hidden (guess)  "
+          "x = not a shot  1/2 = add a missed shot of P1/P2 here  n/b = next/previous  "
+          "q = save and quit\n")
+
+    cache = {}
+
+    def read(fr):
+        if fr not in cache:
+            if len(cache) > 400:
+                cache.clear()
+            cap.set(cv2.CAP_PROP_POS_FRAMES, fr)
+            ok, img = cap.read()
+            cache[fr] = img if ok else None
+        return cache[fr]
+
+    win = "annotate contacts"
+    cv2.namedWindow(win)
+    k = next((i for i, s in enumerate(shots) if s[0] not in labels), len(shots))
+    while 0 <= k < len(shots):
+        run_frame, pid = shots[k]
+        done = labels.get(run_frame)
+        fr = done["frame"] if done else run_frame
+        decided = None
+        while decided is None:
+            fr = min(max(fr, 0), n_total - 1)
+            frame = read(fr)
+            if frame is None:
+                fr -= 1
+                continue
+            disp, s = _scaled(frame)
+            for p_id in (1, 2):
+                box = boxes.get((fr, p_id))
+                if box is not None:
+                    x, y, w, h = (int(v * s) for v in box)
+                    cv2.rectangle(disp, (x, y), (x + w, y + h),
+                                  (0, 255, 255) if p_id == pid else (160, 160, 160),
+                                  3 if p_id == pid else 1)
+            trail = [ball[g] for g in range(fr - 8, fr + 1) if g in ball]
+            for i, (bx, by) in enumerate(trail):
+                cv2.circle(disp, (int(bx * s), int(by * s)), 2 + i // 3, (0, 140, 255), -1)
+            if fr in ball:
+                bx, by = ball[fr]
+                cv2.circle(disp, (int(bx * s), int(by * s)), 9, (0, 255, 0), 2)
+            zoom = _zoom(frame, boxes.get((fr, pid)))
+            if zoom is not None:
+                z = min(CONTACT_INSET, disp.shape[0] // 2, disp.shape[1] // 3)
+                disp[34:34 + z, disp.shape[1] - z - 6:disp.shape[1] - 6] = cv2.resize(zoom, (z, z))
+            marks = [r for r in labels.values() if r["frame"] == fr]
+            mark = "  ".join(f"[{r['status']} P{r['player_id']}]" for r in marks)
+            head = (f"shot {k + 1}/{len(shots)}  P{pid} ({'near' if pid == 1 else 'far'})  "
+                    f"frame {fr}  ({fr - run_frame:+d} from the run's)  {mark}")
+            cv2.putText(disp, head, (10, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 4)
+            cv2.putText(disp, head, (10, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
+            cv2.imshow(win, disp)
+            key = cv2.waitKey(0) & 0xFF
+            status = {13: "seen", 10: "seen", ord("h"): "hidden", ord("x"): "not_a_shot"}.get(key)
+            if status is not None:
+                labels[run_frame] = {"frame": run_frame if status == "not_a_shot" else fr,
+                                     "player_id": pid, "status": status, "run_frame": run_frame}
+                save_contact_labels(output, labels)
+                decided = 1
+            elif key in (ord("1"), ord("2")):
+                p_id = 1 if key == ord("1") else 2
+                labels[("added", fr, p_id)] = {"frame": fr, "player_id": p_id, "status": "added",
+                                               "run_frame": None}
+                save_contact_labels(output, labels)
+            elif key == ord("a"):
+                fr -= 1
+            elif key == ord("d"):
+                fr += 1
+            elif key == ord("w"):
+                fr += 5
+            elif key == ord("s"):
+                fr -= 5
+            elif key == ord("n"):
+                decided = 1
+            elif key == ord("b"):
+                decided = -1
+            elif key == ord("q"):
+                decided = 0
+        if decided == 0:
+            break
+        k += decided
+    cap.release()
+    cv2.destroyAllWindows()
+    save_contact_labels(output, labels)
+    n_added = sum(1 for r in labels.values() if r["status"] == "added")
+    print(f"\nSaved {len(labels)} contacts ({n_added} added) to {output}")
+
+
 def main():
     """Dispatch to the boxes or court annotator per the CLI subcommand."""
     parser = argparse.ArgumentParser(description="Ground-truth annotation tool")
@@ -609,11 +776,21 @@ def main():
     ps.add_argument("--output", default=None,
                     help="output CSV (default: ground_truth/shots_<video name>_gt.csv)")
 
+    pk = sub.add_parser("contacts", help="mark the true contact frame of every shot")
+    pk.add_argument("--video", default="data/input2.mp4")
+    pk.add_argument("--results", default=os.path.join(OUTPUT_ROOT, "realtime"),
+                    help="results folder whose shots are gone through (default: outputs/realtime)")
+    pk.add_argument("--output", default=None,
+                    help="output CSV (default: ground_truth/contacts_<video name>_gt.csv)")
+
     args = parser.parse_args()
     kinds = {"boxes": "players", "court": "court", "ball": "ball", "bounce": "bounce",
-             "shots": "shots"}
+             "shots": "shots", "contacts": "contacts"}
     output = args.output or ground_truth_path(kinds[args.mode], args.video)
-    if args.mode == "shots":
+    if args.mode == "contacts":
+        p = clip_paths(args.video, args.results)
+        annotate_contacts(args.video, p["shots_csv"], output, p["players_csv"], p["ball_csv"])
+    elif args.mode == "shots":
         p = clip_paths(args.video, args.results)
         annotate_shots(args.video, p["shots_csv"], output, p["players_csv"], p["ball_csv"])
     elif args.mode == "boxes":
