@@ -471,7 +471,37 @@ fixed lag of 16 frames (0.5 s), and checks that the ball can do what the path sa
   top of a vertical rise gravity keeps a ball within 6 px for 12 frames at most).
   The spot is remembered for 10 s. This removed a TV camera's lens, a spectator
   and a ball kid's head, each taken for the ball several times.
+- **Nothing stays on a player's body.** Whatever its flight, gravity takes a free
+  ball more than 15 cm away from any point within 2√(2 · 0.15 / g) ≈ 0.35 s, and
+  only a hit brings it back. A candidate in a player's box seen at least three
+  times within 15 cm of one place relative to the player's feet (in metres, from
+  the court there), the first two more than 0.35 s apart and all within 0.7 s, is
+  part of the player: their head, most of the time. The place is remembered for
+  10 s, following the player, and a candidate there for three frames in a row is
+  dropped; the tracker does not follow it either. Replayed on the 22 clips with
+  hand labels (below), it kept every hand-labelled ball position: with the current
+  detector the precision on the labels went from 0.978 to 0.985, the contacts
+  within one frame from 0.798 to 0.808 and the bounce recall from 0.920 to 0.932;
+  with the detector trained on public footage the contacts within 3 frames went
+  from 0.888 to 0.897, and one contact that was 10 frames off was lost. Of a
+  sample of the positions it removed, about 30 in 40 were heads (bald or capped),
+  2 a ball lying on the court after the point, and 5–7 a real ball passing right
+  in front of a head, toward the camera (`--no-body-filter` turns it off). Run
+  live on 7 of those clips (CPU), the tracker not following those places added to
+  it: bounce recall 0.952 → 0.968 with the current detector, the ball seen at the
+  marked contacts 0.970 → 0.985 with the other one, and no labelled ball lost.
 - Still detections never start or keep a track (a ball kid holding a ball).
+
+**Replaying the path search.** Every candidate of the detector is saved
+(`ball_candidates_<clip>.csv`), with the players, the court and the frames the
+path search ran on, so [`evaluation/replay_ball_path.py`](evaluation/replay_ball_path.py)
+chooses the ball's path again on a finished run, frame by frame as live, without
+the video or a GPU, and runs the bounce and shot analysis again on it. On three
+sets of Kaggle runs (22 + 22 + 31 clips) it gives back the same positions on all
+but 0, 8 and 7 of 10–14 thousand frames (two short stretches of one clip), and
+the same scores. What it cannot replay is what reads the video: the crops the
+tracker looked at, and the second look at short gaps (the run's own results are
+reused there).
 
 **The detector's training** ([`notebooks/ball_motion_training_kaggle.ipynb`](notebooks/ball_motion_training_kaggle.ipynb)).
 [`training/build_ball_dataset.py`](training/build_ball_dataset.py) replays the
@@ -503,6 +533,21 @@ the `input*` clips with the current detector and the new one;
 [`evaluation/compare_ball_models.py`](evaluation/compare_ball_models.py) compares the
 runs: the ball seen during play, by a player and away from them, the hand-labelled
 positions, the marked contacts and bounces.
+
+The detector takes heads, shoes and rackets for the ball, above all by the players,
+where the contacts are. So the dataset also has **hard negatives** there: crops
+centred near a player's head or feet (from the person boxes; only the persons holding
+a racket, then followed, not the ball kids, line judges or crowd) or on a racket
+(RacketVision's manual racket boxes), with the ball known to be outside the crop, as
+many as the positives by a player (`--body-negatives`; shares 50 % heads, 30 %
+rackets, 20 % feet, after the false balls the path search removes). They are also
+cut on the frame halfway between two labels at most 0.25 s apart (`--no-between`
+turns this off): the ball is not labelled there, but with no player within reach of
+the chord between the two labels nothing can hit it, and in that time gravity or a
+bounce takes it at most a player's height off the chord; where RacketVision's own
+tracker puts the ball, no crop is cut either. On 4 RacketVision rallies: 429
+positives, 657 negatives of which 204 hard (110 heads, 59 feet, 35 rackets; 20 on
+halfway frames).
 
 **Speed.**
 
@@ -599,6 +644,7 @@ python analysis/shot_explain.py     --video data/input2.mp4 --frame 116   # why 
 python analysis/shot_explain.py     --video data/input2.mp4 --all [--realtime | --bounces]
 python analysis/shot_explain.py     --video data/input2.mp4 --realtime --enrich   # add the why to an older run
 python realtime/replay_analysis.py  --video data/input2.mp4   # real-time bounces and shots again, no GPU
+python evaluation/replay_ball_path.py --run outputs/realtime --out outputs/replay/realtime  # the ball's path again
 
 # 3. Motion estimation
 python motion_estimation/optical_flow.py   --frames 200
