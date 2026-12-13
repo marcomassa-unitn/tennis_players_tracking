@@ -101,6 +101,10 @@ STILL_MEMORY_S = 10.0      # a still spot is dropped at once for this long after
 STILL_PLAYER_SIDE = 0.6    # by a player (box grown by this x width on the sides and...
 STILL_PLAYER_TOP = 1.0     # ...this x height above: the ball held, the top of a toss)
                            # nothing counts as still
+BODY_RADIUS_M = 0.15       # a candidate back within this of one place relative to a
+                           # player's feet after longer than a free ball can stay that
+                           # close to any point, 2 sqrt(2 r / g) (0.35 s): part of the player
+GRAVITY_MS2 = 9.81
 SPIKE_SPEED_PX = 80       # a detection this fast in and out...
 SPIKE_DETOUR = 3.0         # ...on a path this much longer than its neighbours' gap
                            # is a one-frame false positive
@@ -548,6 +552,113 @@ class StillSpots:
         return still
 
 
+class BodySpots:
+    """Places on a player's body the detector takes for the ball: a head, a shoe.
+
+    A free ball cannot keep one place relative to a player for long: whatever its
+    flight, gravity takes it more than r away from any point within T = 2 sqrt(2 r / g)
+    seconds (at the top of a toss it is slowest, and it is that long within r of the
+    top), and only a hit brings it back. A candidate in a player's box seen at least
+    three times, the first two more than T apart, within r of one place relative to
+    the player's feet (in metres, from the court at the feet) moves with the player:
+    the detector misses frames, so it is not asked to be there in every one; within
+    2 T, too short for the player to hit the ball twice at one place of their body.
+    Like a still spot the place is then remembered, following the player, and a
+    candidate there is dropped as soon as it is there for the third frame in a row.
+    _rides_a_player catches what keeps its place in the box over 3 frames; this catches
+    what the box does not hold still (it grows with an arm, a racket) and what the
+    detector sees only now and then.
+    """
+
+    def __init__(self, fps, reach=None):
+        self.r = BODY_RADIUS_M
+        span = 2.0 * np.sqrt(2.0 * self.r / GRAVITY_MS2) * fps
+        self.n = max(3, int(np.ceil(span)))
+        self.memory = max(1, int(round(STILL_MEMORY_S * fps)))
+        self.reach = reach
+        self.recent = {}                # frame -> [(pid, ox, oy)] of the candidates in a box
+        self.where = {}                 # frame -> [(cx, cy, pid, ox, oy)] (recent frames)
+        self.spots = []                 # [pid, ox, oy, last frame seen]
+        self.n_dropped = 0
+
+    def _offsets(self, cx, cy, players):
+        """[(pid, ox, oy)]: metres from the feet of each player whose box holds (cx, cy)."""
+        out = []
+        for pid, (x, y, w, h) in players:
+            if not (w > 0 and h > 0 and x <= cx <= x + w and y <= cy <= y + h):
+                continue
+            fx, fy = x + w / 2, y + h
+            if self.reach is not None:
+                scale = self.reach.scale_at(fx, fy)
+            else:
+                scale = h / 1.8                     # a player's height, without a court
+            out.append((pid, (cx - fx) / scale, (cy - fy) / scale))
+        return out
+
+    def _spot(self, frame, pid, ox, oy):
+        for sp in self.spots:
+            if (sp[0] == pid and np.hypot(ox - sp[1], oy - sp[2]) <= self.r
+                    and frame - sp[3] <= self.memory):
+                return sp
+        return None
+
+    def update(self, frame, centres, players):
+        """Record the candidates of `frame`; True for each one on a body spot."""
+        flags = np.zeros(len(centres), bool)
+        here, where = [], []
+        for j, (cx, cy) in enumerate(centres):
+            for pid, ox, oy in self._offsets(cx, cy, players):
+                here.append((pid, ox, oy))
+                where.append((cx, cy, pid, ox, oy))
+                # frames back at which a candidate sat on the same place of this player
+                seen = [k for k in range(1, 2 * self.n + 1)
+                        if any(q == pid and np.hypot(qx - ox, qy - oy) <= self.r
+                               for q, qx, qy in self.recent.get(frame - k, ()))]
+                spot = self._spot(frame, pid, ox, oy)
+                if spot is not None and 1 in seen and 2 in seen:
+                    spot[1:] = [ox, oy, frame]
+                    flags[j] = True
+                elif len(seen) >= 2 and seen[-1] >= self.n:
+                    if spot is None:
+                        self.spots.append([pid, ox, oy, frame])
+                    else:
+                        spot[3] = frame
+                    flags[j] = True
+        self.recent[frame] = here
+        self.where[frame] = where
+        for f in [f for f in self.recent if f < frame - 2 * self.n]:
+            del self.recent[f]
+        self.spots = [sp for sp in self.spots if frame - sp[3] <= self.memory]
+        self.n_dropped += int(flags.sum())
+        return flags
+
+    def on_spot(self, cx, cy, players):
+        """True if (cx, cy) is on a known body spot of a player whose box holds it.
+
+        players: boxes without ids (the tracker's), so any player's spot counts: a
+        head is a head.
+        """
+        if not self.spots:
+            return False
+        for _, ox, oy in self._offsets(cx, cy, list(enumerate(players))):
+            if any(np.hypot(ox - sp[1], oy - sp[2]) <= self.r for sp in self.spots):
+                return True
+        return False
+
+    def covers(self, frame, cx, cy):
+        """True if the candidate at (cx, cy) of a recent frame is on a body spot known now."""
+        for x, y, pid, ox, oy in self.where.get(frame, ()):
+            if abs(x - cx) <= 0.5 and abs(y - cy) <= 0.5 and any(
+                    sp[0] == pid and np.hypot(ox - sp[1], oy - sp[2]) <= self.r
+                    for sp in self.spots):
+                return True
+        return False
+
+    def forget_before(self, frame):
+        for f in [f for f in self.where if f < frame]:
+            del self.where[f]
+
+
 class OnlinePathDP:
     """Fixed-lag version of the offline tracking, for the live pipeline.
 
@@ -558,11 +669,15 @@ class OnlinePathDP:
     blob runs, outliers) then runs on a rolling window and finalises the frame
     `clean_lag` frames older still. With the defaults a position is final 0.5 s
     after its frame at 30 fps.
+
+    body_filter: candidates on a place of a player's body (BodySpots) are dropped;
+    off only to compare with the path as it was before.
     """
 
     WINDOW = 30                         # frames of context kept for the clean-up
 
-    def __init__(self, fps, frame_height=1080, lag=10, clean_lag=6, reach=None):
+    def __init__(self, fps, frame_height=1080, lag=10, clean_lag=6, reach=None,
+                 body_filter=True):
         self.dp = PathDP(fps, frame_height, reach)
         self.fps, self.height = fps, frame_height
         self.lag, self.clean_lag = lag, clean_lag
@@ -576,6 +691,7 @@ class OnlinePathDP:
         self.on_player = {}             # frame -> [(pid, rx, ry)] of candidates in a box
         self.n_riding = 0               # candidates dropped as part of a player
         self.still = StillSpots(fps, frame_height)   # ...and as standing still
+        self.body = BodySpots(fps, reach) if body_filter else None   # ...or on a body
 
     def _rides_a_player(self, frame, cx, cy, players):
         """True if (cx, cy) has kept its place in a player's box for RIDE_FRAMES frames.
@@ -604,6 +720,8 @@ class OnlinePathDP:
     def set_reach(self, reach):
         """Check every link physically (ball_reach.BallReach) from now on."""
         self.dp.reach = reach
+        if self.body is not None:
+            self.body.reach = reach
 
     def push(self, frame, rows, players=()):
         """Add the candidates [(frame, x1, y1, x2, y2, conf, motion, source)] of `frame`.
@@ -624,6 +742,10 @@ class OnlinePathDP:
         still = self.still.update(frame, [((r[1] + r[3]) / 2, (r[2] + r[4]) / 2) for r in rows],
                                   [b for _, b in players])
         rows = [r for r, s in zip(rows, still) if not s]
+        if self.body is not None and players:
+            on_body = self.body.update(frame, [((r[1] + r[3]) / 2, (r[2] + r[4]) / 2)
+                                               for r in rows], players)
+            rows = [r for r, b in zip(rows, on_body) if not b]
         good = [r[:7] for r in rows if r[5] >= MIN_TRACK_CONF
                 and (r[6] >= MIN_MOTION or frame == self.first)]
         if players:
@@ -663,6 +785,14 @@ class OnlinePathDP:
             del window[f]
             del self.committed[f]
         self.still.n_dropped += len(on_spot)
+        if self.body is not None:
+            # The same for a body spot, found after its first frames were committed.
+            on_body = [f for f, b in window.items() if f > self.finalised
+                       and self.body.covers(f, (b[0] + b[2]) / 2, (b[1] + b[3]) / 2)]
+            for f in on_body:
+                del window[f]
+                del self.committed[f]
+            self.body.n_dropped += len(on_body)
         clean = drop_outliers(drop_short_blob_runs(window, self.blobs), self.height)
         out = {f: b for f, b in clean.items() if self.finalised < f <= upto}
         self.final.update(out)
@@ -670,6 +800,8 @@ class OnlinePathDP:
         keep_from = self.finalised - self.WINDOW
         self.committed = {f: b for f, b in self.committed.items() if f >= keep_from}
         self.blobs = {b for b in self.blobs if b[0] >= keep_from}
+        if self.body is not None:
+            self.body.forget_before(self.finalised + 1)
         return dict(sorted(out.items()))
 
     def flush(self):

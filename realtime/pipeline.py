@@ -132,8 +132,9 @@ class RealtimePipeline:
                  players_csv=None, clock="all", search=None, search_every=None,
                  display=False, video_out=None, max_frames=None, hands=("right", "right"),
                  shots=True, figures=False, device=None, log_every=150, background=None,
-                 fallback=None, refill=True):
+                 fallback=None, refill=True, body_filter=True):
         self.video = video
+        self.body_filter = body_filter
         self.paths = clip_paths(video, output)
         self.model = model
         self.court_csv_in = court_csv
@@ -226,8 +227,9 @@ class RealtimePipeline:
         fallback = load_backend(self.fallback, device=self.device) if self.fallback else None
         self.ball = OnlineBallTracker(backend, self.bg.scale, H, search, search_every,
                                       fallback=fallback, fps=fps)
-        self.path = OnlinePathDP(fps, H)
-        self.ball.set_still(self.path.still)    # never follow what stands still
+        self.path = OnlinePathDP(fps, H, body_filter=self.body_filter)
+        self.ball.set_still(self.path.still)    # never follow what stands still...
+        self.ball.set_body(self.path.body)      # ...or a place on a player's body
         self._last_final = None
         candidates = []
         self.live_rows = []                 # zero-lag Kalman estimate, per frame
@@ -456,6 +458,7 @@ class RealtimePipeline:
             "ball_off_its_way_back": self.ball.n_off_corridor,
             "ball_riding_a_player": self.path.n_riding,
             "ball_standing_still": self.path.still.n_dropped,
+            "ball_on_a_body": None if self.path.body is None else self.path.body.n_dropped,
             "ball_fallback_crops_per_frame": round(
                 self.ball.n_fallback / max(len(self.timer.frame_ms), 1), 3),
             "ball_positions_final": len(self.path.final),

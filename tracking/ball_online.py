@@ -237,6 +237,7 @@ class OnlineBallTracker:
         self.last_players = ()         # the player boxes then
         self.reach = None              # ball_reach.BallReach, once the court is known
         self.still = None              # ball_tracking.StillSpots of the path search
+        self.body = None               # ...and its BodySpots
         self.players = ()              # player boxes of the current frame
         self.n_refused = 0             # SEARCH detections the ball could not reach
 
@@ -247,12 +248,17 @@ class OnlineBallTracker:
         """Never follow what the path search found standing still (StillSpots)."""
         self.still = still
 
+    def set_body(self, body):
+        """Never follow a place on a player's body the path search found (BodySpots)."""
+        self.body = body
+
     def _moves(self, frame_idx, det):
-        """False on a known still spot: a camera lens, a head in the crowd."""
-        if self.still is None:
-            return True
-        return not self.still.is_still(frame_idx, (det[0] + det[2]) / 2, (det[1] + det[3]) / 2,
-                                       self.players)
+        """False on a known still spot (a camera lens, a head in the crowd) or on a
+        known place of a player's body (their head)."""
+        cx, cy = (det[0] + det[2]) / 2, (det[1] + det[3]) / 2
+        if self.still is not None and self.still.is_still(frame_idx, cx, cy, self.players):
+            return False
+        return self.body is None or not self.body.on_spot(cx, cy, self.players)
 
     def set_reach(self, reach):
         """After a loss, start again only where the ball can be (ball_reach)."""

@@ -71,6 +71,10 @@ class BallReach:
         n = len(g)
         return np.hypot(*(ends[n:] - ends[:n]).T)
 
+    def scale_at(self, x, y):
+        """Image scale (px per metre) at the ground point seen at pixel (x, y)."""
+        return float(self._px_per_metre(self.ground(x, y)[None])[0])
+
     def points3d(self, x, y):
         """(x_m, y_m, h) of the points seen at pixel (x, y), for BALL_HEIGHTS_M."""
         h = BALL_HEIGHTS_M
