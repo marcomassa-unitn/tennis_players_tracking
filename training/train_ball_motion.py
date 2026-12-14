@@ -10,6 +10,8 @@ Needs ultralytics and a GPU (see notebooks/ball_motion_training_kaggle.ipynb).
 Usage (from project root):
     python training/train_ball_motion.py --data datasets/ball_motion/data.yaml
     python training/train_ball_motion.py --model yolov8s.pt --epochs 150
+    python training/train_ball_motion.py --model models/ball_motion_ext.pt \
+        --optimizer SGD --lr0 0.002 --warmup-epochs 1 --epochs 30   # a fine-tune
 """
 
 import argparse
@@ -71,6 +73,12 @@ def main():
                         help="image cache (default: RAM, off on Windows); 'none' for a "
                              "dataset larger than the memory")
     parser.add_argument("--patience", type=int, default=TRAIN_ARGS["patience"])
+    parser.add_argument("--optimizer", default=None,
+                        help="e.g. SGD, AdamW (default: ultralytics' auto, which ignores "
+                             "--lr0); a fine-tune wants SGD with a small --lr0")
+    parser.add_argument("--lr0", type=float, default=None,
+                        help="initial learning rate (with --optimizer)")
+    parser.add_argument("--warmup-epochs", type=float, default=None, dest="warmup_epochs")
     parser.add_argument("--project", default="runs/ball_motion")
     parser.add_argument("--name", default="train")
     args = parser.parse_args()
@@ -79,6 +87,9 @@ def main():
     extra = {"device": args.device} if args.device is not None else {}
     if args.cache is not None:
         extra["cache"] = False if args.cache == "none" else args.cache
+    for key in ("optimizer", "lr0", "warmup_epochs"):
+        if getattr(args, key) is not None:
+            extra[key] = getattr(args, key)
     train(args.data, args.model, args.project, args.name, epochs=args.epochs,
           batch=args.batch, patience=args.patience, **extra)
 

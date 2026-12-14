@@ -18,6 +18,7 @@ Per run:
 
 Usage (from project root):
     python evaluation/compare_ball_models.py current=outputs/realtime new=outputs/realtime_new
+    python evaluation/compare_ball_models.py current=... new=... --clips input1,input2,input11,input23-31
 """
 
 from __future__ import annotations
@@ -139,9 +140,23 @@ def contact_scores(root, clip, gt_dir):
     return seen, len(real), errs, missed, len(s) - len(used)
 
 
+def parse_clips(text):
+    """'input1,input23-25' -> {'input1', 'input23', 'input24', 'input25'}."""
+    out = set()
+    for part in text.split(","):
+        m = re.fullmatch(r"input(\d+)(?:-(\d+))?", part.strip())
+        if not m:
+            raise SystemExit(f"Not an input<N> clip or range: {part!r}")
+        lo = int(m.group(1))
+        out |= {f"input{n}" for n in range(lo, int(m.group(2) or lo) + 1)}
+    return out
+
+
 def compare(runs, gt_dir=GROUND_TRUTH_DIR, radius=10.0, bounce_tol=2.0, fps=30.0,
-            per_clip=False):
+            per_clip=False, only=None):
     clips = clips_of(runs.values())
+    if only is not None:
+        clips = [c for c in clips if c in only]
     if not clips:
         raise SystemExit("No input<N> clip in common between the runs")
     acc = {n: {"cov": np.zeros(6), "tp": 0, "fp": 0, "fn": 0, "c_seen": 0, "c_n": 0,
@@ -216,9 +231,13 @@ def main():
     parser.add_argument("--fps", type=float, default=30.0)
     parser.add_argument("--per-clip", action="store_true")
     parser.add_argument("--csv", default=None, help="write the summary here")
+    parser.add_argument("--clips", default=None,
+                        help="comma-separated input<N> clips, or ranges like input23-31: "
+                             "only these (e.g. the ones no detector was trained on)")
     args = parser.parse_args()
     runs = dict(r.split("=", 1) for r in args.runs)
-    out = compare(runs, args.gt_dir, args.radius, args.bounce_tol, args.fps, args.per_clip)
+    out = compare(runs, args.gt_dir, args.radius, args.bounce_tol, args.fps, args.per_clip,
+                  only=parse_clips(args.clips) if args.clips else None)
     if args.csv:
         out.to_csv(args.csv)
 

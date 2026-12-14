@@ -549,6 +549,29 @@ tracker puts the ball, no crop is cut either. On 4 RacketVision rallies: 429
 positives, 657 negatives of which 204 hard (110 heads, 59 feet, 35 rackets; 20 on
 halfway frames).
 
+Run live on the 31 `input*` clips, the detector trained on public footage sees more
+of the ball than the current one, but places the contacts worse. On the 12 clips
+neither was trained on (`input1`, `input2`, `input11`, `input23`–`input31`): ball
+seen during play 0.69 → 0.74, by a player 0.80 → 0.93, precision on the labels
+0.978 → 0.993; but contacts within one frame 0.87 → 0.78 (within 3: 0.94 → 0.87)
+and bounce recall 0.88 → 0.80. It misses the ball where it matters most: at the
+racket, a blur on the strings, which the current detector finds at a low
+confidence; and behind a player, where the path then follows the player's head.
+Its boxes are also smaller (median side 9 px against 13: its labels are points, the
+box is the moving blob), which raises the scale-free pace of the shot analysis by
+~40 %; the shot types stay as right (83/97 against 82/98).
+
+**Fine-tuning it on the project's clips** ([`notebooks/ball_finetune_kaggle.ipynb`](notebooks/ball_finetune_kaggle.ipynb)).
+It trains the public-footage detector further on the dataset of the current one
+(`input3`–`input22`), from its weights with SGD at a fifth of the usual learning
+rate (`training/train_ball_motion.py --optimizer SGD --lr0 0.002`), so as to keep
+what it learnt and learn the blurred ball at the racket. Only the project's crops:
+one model cannot learn both box sizes. It then runs the three detectors on every
+`input*` clip and compares them on all of them and on the 12 never trained on
+(`compare_ball_models.py --clips input1,input2,input11,input23-31`).
+`pack_kaggle_inputs.py` packs the `input*` clips only, and the notebook reads only
+those: a test clip never reaches a dataset.
+
 **Speed.**
 
 | | input2 (34 s) | input1 (7 s) |
